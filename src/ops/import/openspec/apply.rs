@@ -1,5 +1,3 @@
-#![cfg_attr(coverage_nightly, coverage(off))]
-
 use std::collections::BTreeMap;
 
 use rusqlite::{OptionalExtension, Transaction, params};

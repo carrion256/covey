@@ -6,10 +6,10 @@ use std::sync::{
 mod support;
 
 use covey::{
-    ArtifactKind, ClaimNextReq, ClaimReadyQueueReq, ClaimSubtaskReq, ConflictResolutionState,
-    Covey, CoveyError, CreateSubtaskRequest, CreateWorkSubtaskReq, DecideReviewReq,
-    EnqueueForApplyReq, EventPayload, FenceSeq, IdempotencyKey, LeaseDurationMs, ManualClock,
-    MarkAppliedReq, MarkInFlightReq, OpenSpecArchiveStatusState, OverlapQueryReq,
+    ArtifactKind, ClaimNextReq, ClaimReadyQueueReq, ClaimState, ClaimSubtaskReq,
+    ConflictResolutionState, Covey, CoveyError, CreateSubtaskRequest, CreateWorkSubtaskReq,
+    DecideReviewReq, EnqueueForApplyReq, EventPayload, FenceSeq, IdempotencyKey, LeaseDurationMs,
+    ManualClock, MarkAppliedReq, MarkInFlightReq, OpenSpecArchiveStatusState, OverlapQueryReq,
     PublishArtifactReq, RecordApplyVerificationReq, RecordLandingReceiptReq,
     RecordOpenSpecArchiveStatusReq, RecordRuntimeAttestationReq, RegisterSessionReq,
     ReleaseClaimReq, ReleaseReservationReq, RenewClaimReq, RenewReservationReq,
@@ -180,6 +180,39 @@ fn review_session_for(rig: &Rig, subtask_id: &str) -> String {
         |row| row.get(0),
     )
     .expect("reviewer session")
+}
+
+/// The persisted state of one claim row.
+fn claim_state(rig: &Rig, claim_id: &str) -> String {
+    let conn = Connection::open(&rig.db_path).expect("open db");
+    conn.query_row(
+        "SELECT state FROM claims WHERE claim_id = ?1",
+        params![claim_id],
+        |row| row.get(0),
+    )
+    .expect("claim row")
+}
+
+/// The subtask a session still points at, if any.
+fn session_active_subtask(rig: &Rig, session_token: &str) -> Option<String> {
+    let conn = Connection::open(&rig.db_path).expect("open db");
+    conn.query_row(
+        "SELECT active_subtask_id FROM sessions WHERE session_token = ?1",
+        params![session_token],
+        |row| row.get(0),
+    )
+    .expect("session row")
+}
+
+/// The persisted state and claim pointer of one subtask row.
+fn subtask_row(rig: &Rig, subtask_id: &str) -> (String, Option<String>) {
+    let conn = Connection::open(&rig.db_path).expect("open db");
+    conn.query_row(
+        "SELECT state, current_claim_id FROM subtasks WHERE subtask_id = ?1",
+        params![subtask_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .expect("subtask row")
 }
 
 fn seed_work(covey: &Covey, subtask_id: &str) -> (String, String) {
@@ -1756,6 +1789,7 @@ fn artifact_review_success_supersede_and_claim_renewal_paths_are_observable(rig:
             .expect("valid start-subtask request"),
         )
         .expect("start review");
+    let events_before_decision = rig.covey.fetch_events(0, 1_000).expect("events").len();
     rig.covey
         .decide_review(
             DecideReviewReq::try_from_raw_parts(
@@ -1770,18 +1804,106 @@ fn artifact_review_success_supersede_and_claim_renewal_paths_are_observable(rig:
             .expect("valid review decision request"),
         )
         .expect("decide review");
+    assert!(
+        rig.covey.fetch_events(0, 1_000).expect("events").len() > events_before_decision,
+        "the decision records itself"
+    );
 
+    // Approving an applyable canonical-apply artifact settles the producer's
+    // hold: the claim row is released, the session stops pointing at the
+    // subtask, and the subtask stops pointing at the claim.
+    assert_eq!(claim_state(&rig, work_claim.claim_id.as_str()), "released");
+    assert_eq!(session_active_subtask(&rig, &worker), None);
+    let (work_state, work_claim_id) = subtask_row(&rig, &work_id);
+    assert_eq!(
+        work_state, "ready_for_apply",
+        "the approved canonical-apply artifact is queued for apply"
+    );
+    assert_eq!(work_claim_id, None);
+
+    // A claim the engine already settled cannot be released again, and the
+    // refusal writes nothing.
+    let events_before_refusal = rig.covey.fetch_events(0, 1_000).expect("events").len();
+    let refused = rig.covey.release_claim(
+        ReleaseClaimReq::try_from_raw_parts(
+            worker.clone(),
+            work_claim.claim_id.clone(),
+            work_claim.fence_seq,
+            id_key("release-approved-work-claim"),
+        )
+        .expect("valid release-claim request"),
+    );
+    assert!(
+        matches!(
+            &refused,
+            Err(CoveyError::ClaimNotHeld { claim_id, state })
+                if claim_id.as_str() == work_claim.claim_id.as_str()
+                    && *state == ClaimState::Released
+        ),
+        "releasing a settled claim is refused with its state: {refused:?}"
+    );
+    assert_eq!(claim_state(&rig, work_claim.claim_id.as_str()), "released");
+    assert_eq!(session_active_subtask(&rig, &worker), None);
+    assert_eq!(
+        subtask_row(&rig, &work_id).1,
+        None,
+        "the refusal leaves the subtask claim pointer alone"
+    );
+    assert_eq!(
+        rig.covey.fetch_events(0, 1_000).expect("events").len(),
+        events_before_refusal,
+        "the refusal appends no event"
+    );
+
+    // The successful release path stays covered: a second work subtask is
+    // claimed and released by the same session.
+    let (_release_orch, release_work_id) = seed_work(&rig.covey, "artifact_review_release_only");
+    let release_claim = rig
+        .covey
+        .claim_subtask(
+            ClaimSubtaskReq::try_from_raw_parts(
+                worker.clone(),
+                release_work_id.clone(),
+                covey::LeaseDurationMs::parse(30_000).expect("valid lease duration"),
+                id_key("claim-release-only"),
+            )
+            .expect("valid claim-subtask request"),
+        )
+        .expect("claim the second work subtask");
     rig.covey
         .release_claim(
             ReleaseClaimReq::try_from_raw_parts(
-                worker,
-                work_claim.claim_id,
-                work_claim.fence_seq,
-                id_key("release-approved-work-claim"),
+                worker.clone(),
+                release_claim.claim_id.clone(),
+                release_claim.fence_seq,
+                id_key("release-only-claim"),
             )
             .expect("valid release-claim request"),
         )
-        .expect("release approved work claim");
+        .expect("release a held claim");
+    assert_eq!(
+        claim_state(&rig, release_claim.claim_id.as_str()),
+        "released"
+    );
+    assert_eq!(session_active_subtask(&rig, &worker), None);
+    assert_eq!(
+        subtask_row(&rig, &release_work_id),
+        ("available".to_owned(), None)
+    );
+    let released = rig
+        .covey
+        .fetch_events(0, 1_000)
+        .expect("events")
+        .into_iter()
+        .filter_map(|event| event.typed().ok())
+        .any(|event| {
+            matches!(
+                &event.payload,
+                EventPayload::ClaimReleased(req)
+                    if req.claim_id.as_str() == release_claim.claim_id.as_str()
+            )
+        });
+    assert!(released, "the successful release still records its event");
 }
 
 proptest! {

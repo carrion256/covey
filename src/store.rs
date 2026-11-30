@@ -1,5 +1,3 @@
-#![cfg_attr(coverage_nightly, coverage(off))]
-
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -17,7 +15,7 @@ use crate::{
     config::WorkflowProfile,
     error::{CoveyError, Result},
     model::{
-        Claim, ClaimState, EventType, LeaseDeadlineMs, LeaseDurationMs,
+        Claim, ClaimState, CoveyTypeValidationError, EventType, LeaseDeadlineMs, LeaseDurationMs,
         MetaTaskAutoCompletedPayload, MetaTaskClosure, MetaTaskState, ObjectType, ReadyQueueClaim,
         ReadyQueueState, ReviewState, SessionState, SubtaskKind, SubtaskState, TimestampMs,
         claim_state_name, meta_task_closure_name, meta_task_state_name, ready_queue_state_name,
@@ -44,6 +42,12 @@ pub struct Covey {
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) workflow: WorkflowProfile,
     pub(crate) read_only: bool,
+    /// The read-only connection reads share, opened on first use.
+    ///
+    /// Only a file-backed writable store pools one. A `:memory:` store lives
+    /// inside the connection that created it, and a store opened read-only
+    /// already owns a read-only connection, so both read through `conn`.
+    pub(crate) read_conn: Mutex<Option<Connection>>,
 }
 
 static_assertions::assert_impl_all!(Covey: Send, Sync);
@@ -92,6 +96,7 @@ impl Covey {
         Ok(Self {
             db_path: Some(db_path),
             conn: Mutex::new(conn),
+            read_conn: Mutex::new(None),
             clock,
             workflow,
             read_only: false,
@@ -128,8 +133,7 @@ impl Covey {
                 path: db_path.display().to_string(),
             });
         }
-        let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        apply_read_pragmas(&conn)?;
+        let conn = open_read_connection(&db_path)?;
         let found = schema_version(&conn)?;
         let expected = crate::schema::expected_schema_version();
         if found != expected {
@@ -138,6 +142,7 @@ impl Covey {
         Ok(Self {
             db_path: Some(db_path),
             conn: Mutex::new(conn),
+            read_conn: Mutex::new(None),
             clock,
             workflow,
             read_only: true,
@@ -180,14 +185,39 @@ impl Covey {
         Ok(result)
     }
 
+    /// The path a pooled read connection opens, or `None` when reads must
+    /// share the writer connection.
+    ///
+    /// A `:memory:` store lives only inside the connection that created it,
+    /// and a store opened read-only already owns a read-only connection.
+    fn pooled_read_path(&self) -> Option<&Path> {
+        if self.read_only {
+            return None;
+        }
+        let path = self.db_path.as_deref()?;
+        (path != Path::new(":memory:")).then_some(path)
+    }
+
+    /// Runs one read on the store's shared read-only connection.
+    ///
+    /// A file-backed writable store keeps one connection, opened on the first
+    /// read and reused after it, so a read costs one query instead of a
+    /// connection and its pragmas. Reads are serialised on it while they run, so
+    /// the closure must not start another read or a write: the mutex is not
+    /// reentrant, and no call site needs it to be.
     pub(crate) fn with_read_conn<T, F>(&self, f: F) -> Result<T>
     where
         F: FnOnce(&Connection) -> Result<T>,
     {
-        if let Some(path) = &self.db_path {
-            let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            apply_read_pragmas(&conn)?;
-            return f(&conn);
+        if let Some(path) = self.pooled_read_path() {
+            let mut pool = self
+                .read_conn
+                .lock()
+                .expect("covey read connection mutex poisoned");
+            if let Some(conn) = pool.as_ref() {
+                return f(conn);
+            }
+            return f(pool.insert(open_read_connection(path)?));
         }
 
         let conn = self
@@ -197,27 +227,31 @@ impl Covey {
         f(&conn)
     }
 
+    /// Runs one read transaction on the shared read-only connection.
+    ///
+    /// The connection is the one [`Covey::with_read_conn`] uses; the
+    /// transaction is deferred, so it takes its read lock at the first read
+    /// and every statement in `f` sees one snapshot of the store.
     pub(crate) fn with_read_tx<T, F>(&self, f: F) -> Result<T>
     where
         F: FnOnce(&Transaction<'_>) -> Result<T>,
     {
-        if let Some(path) = &self.db_path {
-            let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            apply_read_pragmas(&conn)?;
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
-            let result = f(&tx)?;
-            tx.commit()?;
-            return Ok(result);
+        if let Some(path) = self.pooled_read_path() {
+            let mut pool = self
+                .read_conn
+                .lock()
+                .expect("covey read connection mutex poisoned");
+            if let Some(conn) = pool.as_mut() {
+                return run_read_tx(conn, f);
+            }
+            return run_read_tx(pool.insert(open_read_connection(path)?), f);
         }
 
         let mut conn = self
             .conn
             .lock()
             .expect("covey writer connection mutex poisoned");
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
-        let result = f(&tx)?;
-        tx.commit()?;
-        Ok(result)
+        run_read_tx(&mut conn, f)
     }
 
     pub(crate) fn log_operation<T, F>(
@@ -262,6 +296,57 @@ fn apply_read_pragmas(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Opens a read-only connection to a store file with the pragmas reads need.
+fn open_read_connection(path: &Path) -> Result<Connection> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    apply_read_pragmas(&conn)?;
+    Ok(conn)
+}
+
+/// Runs `f` in a deferred read transaction on `conn` and commits it.
+fn run_read_tx<T, F>(conn: &mut Connection, f: F) -> Result<T>
+where
+    F: FnOnce(&Transaction<'_>) -> Result<T>,
+{
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+    let result = f(&tx)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+/// Converts a caller-supplied row limit into the integer SQLite binds for
+/// `LIMIT`.
+///
+/// # Errors
+///
+/// Returns [`CoveyError::InputTooLarge`] when the limit does not fit an
+/// `i64`: SQLite would read the wrapped value, and a wrapped limit is either
+/// negative, which lifts the bound, or simply the wrong bound.
+pub(crate) fn limit_as_i64(field: &'static str, limit: usize) -> Result<i64> {
+    i64::try_from(limit).map_err(|_| CoveyError::InputTooLarge {
+        field: field.to_owned(),
+        actual: limit,
+        max: i64::MAX as usize,
+    })
+}
+
+/// The lease clock a read connection sees, ratcheted up to the wall clock.
+///
+/// A read transaction cannot advance the clock, because
+/// [`advance_lease_clock`] is a write, so a reader reads the last tick and
+/// raises it to the wall clock itself: the value the next write would store.
+pub(crate) fn effective_lease_now_read(conn: &Connection, wall_now_ms: i64) -> Result<i64> {
+    let last_tick_ms = conn
+        .query_row(
+            "SELECT last_tick_ms FROM lease_clock WHERE clock_id = 1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    Ok(last_tick_ms.max(wall_now_ms).max(0))
+}
+
 /// Counts a successful mutation by `actor_key` as a liveness signal.
 ///
 /// When `actor_key` is the token of an active session, that session's
@@ -269,8 +354,11 @@ fn apply_read_pragmas(conn: &Connection) -> Result<()> {
 /// holds on work or review has its lease extended to at least the lease clock
 /// plus the claim's own lease duration, capped at the largest deadline the
 /// store can hold. A cleanup claim is left alone: its lease ends with the
-/// path reservations it was issued with. An actor key that names no active
-/// session changes nothing. No event is appended.
+/// path reservations it was issued with. An actor key that is not the token of
+/// an active session matches no row and records nothing, silently: the update
+/// runs `WHERE session_token = ?1 AND state = 'active'`. A caller whose actor
+/// is a principal (registration names its principal id) must therefore record
+/// the session's heartbeat itself. No event is appended.
 fn record_session_liveness(tx: &Transaction<'_>, actor_key: &str, now: i64) -> Result<()> {
     let lease_now = advance_lease_clock(tx, now)?;
     let heartbeats = tx.execute(
@@ -309,12 +397,28 @@ fn record_session_liveness(tx: &Transaction<'_>, actor_key: &str, now: i64) -> R
     Ok(())
 }
 
+/// Counts a successful mutation by `session_token` as that session's
+/// liveness signal, with the token as the actor key.
+///
+/// The body is [`record_session_liveness`]: a mutation names its session as
+/// the actor, so the token is the key that call already takes.
+pub(crate) fn record_session_heartbeat(
+    tx: &Transaction<'_>,
+    session_token: &str,
+    now: i64,
+) -> Result<()> {
+    record_session_liveness(tx, session_token, now)
+}
+
 /// Runs `f` once per `(actor_key, operation, idempotency_key)`.
 ///
 /// A repeated key with the same request returns the stored response without
 /// running `f`; with a different request it is refused. A first, successful
-/// run also counts as a liveness signal for the acting session (see
-/// [`record_session_liveness`]); a replay and a refusal do not.
+/// run also counts as a liveness signal (see [`record_session_liveness`]) when
+/// its actor key is a session token; a replay and a refusal do not.
+/// Registration is the exception: its actor key is the principal id, so it
+/// records the new session's heartbeat explicitly through
+/// [`record_session_heartbeat`].
 pub(crate) fn with_idempotent_mutation<T, Req, F>(
     tx: &Transaction<'_>,
     actor_key: &str,
@@ -439,7 +543,7 @@ pub(crate) fn ordered_claim_candidate(
                 if !meta_task_is_claimable(tx, meta_task_id)? {
                     return Ok(None);
                 }
-                let mut stmt = tx.prepare(
+                let sql = format!(
                     r#"
                     SELECT s.subtask_id
                     FROM subtasks s
@@ -452,39 +556,7 @@ pub(crate) fn ordered_claim_candidate(
                           FROM subtask_dependencies d
                           JOIN subtasks dep ON dep.subtask_id = d.depends_on_subtask_id
                           WHERE d.subtask_id = s.subtask_id
-                            AND NOT (
-                                (dep.kind = 'review' AND dep.state = 'decided')
-                                OR (dep.completion_policy = 'canonical_apply' AND dep.state = 'applied')
-                                OR (
-                                    dep.completion_policy IN ('direct', 'reviewed')
-                                    AND dep.state = 'completed'
-                                )
-                            )
-                            AND NOT EXISTS (
-                                WITH RECURSIVE followup_chain(followup_subtask_id) AS (
-                                    SELECT f.followup_subtask_id
-                                    FROM review_followup_subtasks f
-                                    WHERE f.source_subtask_id = dep.subtask_id
-                                    UNION
-                                    SELECT f.followup_subtask_id
-                                    FROM review_followup_subtasks f
-                                    JOIN followup_chain chain
-                                      ON f.source_subtask_id = chain.followup_subtask_id
-                                )
-                                SELECT 1
-                                FROM followup_chain chain
-                                JOIN subtasks followup
-                                  ON followup.subtask_id = chain.followup_subtask_id
-                                WHERE (followup.kind = 'review' AND followup.state = 'decided')
-                                   OR (
-                                       followup.completion_policy = 'canonical_apply'
-                                       AND followup.state = 'applied'
-                                   )
-                                   OR (
-                                       followup.completion_policy IN ('direct', 'reviewed')
-                                       AND followup.state = 'completed'
-                                   )
-                            )
+                            AND NOT ({})
                       )
                     ORDER BY
                         MAX(
@@ -495,7 +567,9 @@ pub(crate) fn ordered_claim_candidate(
                         s.created_at ASC
                     LIMIT 1
                     "#,
-                )?;
+                    DEPENDENCY_SATISFIED_SQL
+                );
+                let mut stmt = tx.prepare(&sql)?;
                 stmt.query_row(
                     params![
                         subtask_kind_name(kind),
@@ -509,7 +583,7 @@ pub(crate) fn ordered_claim_candidate(
                 .optional()
                 .map_err(Into::into)
             } else {
-                let mut stmt = tx.prepare(
+                let sql = format!(
                     r#"
                     SELECT s.subtask_id
                     FROM subtasks s
@@ -523,39 +597,7 @@ pub(crate) fn ordered_claim_candidate(
                           FROM subtask_dependencies d
                           JOIN subtasks dep ON dep.subtask_id = d.depends_on_subtask_id
                           WHERE d.subtask_id = s.subtask_id
-                            AND NOT (
-                                (dep.kind = 'review' AND dep.state = 'decided')
-                                OR (dep.completion_policy = 'canonical_apply' AND dep.state = 'applied')
-                                OR (
-                                    dep.completion_policy IN ('direct', 'reviewed')
-                                    AND dep.state = 'completed'
-                                )
-                            )
-                            AND NOT EXISTS (
-                                WITH RECURSIVE followup_chain(followup_subtask_id) AS (
-                                    SELECT f.followup_subtask_id
-                                    FROM review_followup_subtasks f
-                                    WHERE f.source_subtask_id = dep.subtask_id
-                                    UNION
-                                    SELECT f.followup_subtask_id
-                                    FROM review_followup_subtasks f
-                                    JOIN followup_chain chain
-                                      ON f.source_subtask_id = chain.followup_subtask_id
-                                )
-                                SELECT 1
-                                FROM followup_chain chain
-                                JOIN subtasks followup
-                                  ON followup.subtask_id = chain.followup_subtask_id
-                                WHERE (followup.kind = 'review' AND followup.state = 'decided')
-                                   OR (
-                                       followup.completion_policy = 'canonical_apply'
-                                       AND followup.state = 'applied'
-                                   )
-                                   OR (
-                                       followup.completion_policy IN ('direct', 'reviewed')
-                                       AND followup.state = 'completed'
-                                   )
-                            )
+                            AND NOT ({})
                       )
                     ORDER BY
                         MAX(
@@ -566,7 +608,9 @@ pub(crate) fn ordered_claim_candidate(
                         s.created_at ASC
                     LIMIT 1
                     "#,
-                )?;
+                    DEPENDENCY_SATISFIED_SQL
+                );
+                let mut stmt = tx.prepare(&sql)?;
                 stmt.query_row(
                     params![
                         subtask_kind_name(kind),
@@ -966,7 +1010,12 @@ pub(crate) fn claim_ready_queue_item(
         return Ok(None);
     }
 
-    let lease_deadline = LeaseDeadlineMs::parse(lease_now + lease_duration_ms.get())?;
+    let lease_deadline_ms = lease_now
+        .checked_add(lease_duration_ms.get())
+        .ok_or_else(|| {
+            CoveyTypeValidationError::new("lease_deadline", "overflows the timestamp range")
+        })?;
+    let lease_deadline = LeaseDeadlineMs::parse(lease_deadline_ms)?;
     let claim_fence_seq = tx
         .query_row(
             r#"

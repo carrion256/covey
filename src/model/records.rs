@@ -2,6 +2,7 @@ use derive_new::new;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::HashSet;
 
+use super::RecordLandingReceiptReq;
 use super::{
     AbandonSubtaskReq, ActorKind, AgentInstanceId, AgentPrincipalId, AnnotateMetaTaskReq,
     ApplyGateBlockerEvidenceId, ApplyGateBlockerKind, ApplyGateBlockerReason, ApplyWorktreePath,
@@ -4855,6 +4856,7 @@ pub enum EventPayload {
     ApplyGateBlockerRecorded(RecordApplyGateBlockerReq),
     SettlementReconcileBlockerRecorded(RecordSettlementReconcileBlockerReq),
     ReadyQueueApplied(MarkAppliedReq),
+    LandingReceiptRecorded(RecordLandingReceiptReq),
     ApplyWorktreeRecorded(RecordApplyWorktreeReq),
     ApplyWorktreeStateRecorded(MarkApplyWorktreeStateReq),
     VcsWorkspaceRecorded(RecordVcsWorkspaceReq),
@@ -4916,6 +4918,7 @@ impl EventPayload {
                 EventType::SettlementReconcileBlockerRecorded
             }
             Self::ReadyQueueApplied(_) => EventType::ReadyQueueApplied,
+            Self::LandingReceiptRecorded(_) => EventType::LandingReceiptRecorded,
             Self::ApplyWorktreeRecorded(_) => EventType::ApplyWorktreeRecorded,
             Self::ApplyWorktreeStateRecorded(_) => EventType::ApplyWorktreeStateRecorded,
             Self::VcsWorkspaceRecorded(_) => EventType::VcsWorkspaceRecorded,
@@ -4978,6 +4981,7 @@ impl EventPayload {
             | Self::SettlementReconcileBlockerRecorded(_)
             | Self::ReadyQueueApplied(_)
             | Self::ReadyQueueSuperseded(_)
+            | Self::LandingReceiptRecorded(_)
             | Self::ProseApplyBlockerRecorded(_) => ObjectType::ReadyQueue,
             Self::ApplyWorktreeRecorded(_) | Self::ApplyWorktreeStateRecorded(_) => {
                 ObjectType::ApplyWorktree

@@ -217,6 +217,7 @@ pub enum EventType {
     ApplyGateBlockerRecorded,
     SettlementReconcileBlockerRecorded,
     ReadyQueueApplied,
+    LandingReceiptRecorded,
     OpenSpecArchiveStatusRecorded,
     ReadyQueueSuperseded,
     ReservationRequested,

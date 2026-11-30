@@ -1,5 +1,6 @@
 use super::*;
 use crate::cli::OpenSpecArchiveStatusStateArg;
+use crate::render_support::LandingReceiptAck;
 
 pub(super) fn dispatch_queue(
     store: &Covey,
@@ -185,14 +186,15 @@ pub(super) fn dispatch_queue(
                 args.landed_commit_oid,
             )?;
             store.record_landing_receipt(req)?;
+            let human = format!("landing receipt recorded {queue_id}");
             Ok(Rendered::summary(
-                serde_json::json!({
-                    "operation": "record_landing_receipt",
-                    "queue_id": queue_id,
-                    "artifact_digest": artifact_digest,
-                    "landed_commit_oid": landed_commit_oid,
-                }),
-                format!("landing receipt recorded {queue_id}"),
+                LandingReceiptAck {
+                    operation: "record_landing_receipt",
+                    queue_id,
+                    artifact_digest,
+                    landed_commit_oid,
+                },
+                human,
             ))
         }
         QueueCommand::MarkApplied(args) => {

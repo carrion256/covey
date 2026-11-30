@@ -559,6 +559,40 @@ fn explicit_json_help_and_version_emit_success_envelopes() {
 }
 
 #[test]
+fn json_after_a_missing_option_value_is_a_json_error_envelope() {
+    let output = run(&["meta", "submit", "--prompt-text", "--json"]);
+    assert_eq!(output.status.code(), Some(2), "a usage error exits 2");
+    let payload = parse_stderr_json(&output);
+    assert_eq!(payload["ok"], Value::Bool(false));
+    assert_eq!(payload["code"], "invalid_args");
+}
+
+#[test]
+fn an_inline_hyphen_value_is_a_value_not_a_version_request() {
+    let data = success_data(&run(&["digest", "blake3", "--text=-V"]));
+    assert_eq!(data["algorithm"], "blake3");
+    assert!(
+        data["digest"]
+            .as_str()
+            .is_some_and(|digest| digest.starts_with("blake3:")),
+        "the text digest is rendered, not the version payload: {data}"
+    );
+}
+
+#[test]
+fn an_inline_prompt_text_hyphen_value_is_not_a_version_request() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db = tmp.path().join("covey.db");
+    let output = run_db(&db, &["meta", "submit", "--prompt-text=-V"]);
+    assert!(
+        output.stdout.is_empty(),
+        "a version request would print its envelope: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(parse_stderr_json(&output)["ok"], Value::Bool(false));
+}
+
+#[test]
 fn queue_mark_in_flight_supersede_and_empty_claim_next_emit_json() {
     let tmp = TempDir::new().expect("tempdir");
     let db = tmp.path().join("covey.db");

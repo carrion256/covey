@@ -701,7 +701,7 @@ fn is_better_droid_mission_artifact_path(path: &str) -> bool {
         .filter(|part| !part.is_empty() && *part != ".")
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    if parts.len() < 5 {
+    if parts.len() < 4 {
         return false;
     }
     parts

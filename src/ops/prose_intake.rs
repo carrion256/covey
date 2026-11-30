@@ -1,5 +1,3 @@
-#![cfg_attr(coverage_nightly, coverage(off))]
-
 use std::{collections::BTreeSet, str::FromStr, time::Instant};
 
 use rusqlite::{OptionalExtension, Transaction, params, types::Type};
@@ -16,10 +14,47 @@ use crate::{
     ops::{meta_task::submit_meta_task_tx, workflow::create_work_subtask_tx},
     queries::collect_rows,
     schema::append_event,
-    validators::require_role,
+    validators::{MAX_IDEMPOTENCY_KEY_LEN, require_role},
 };
 
 const PROSE_PROVENANCE_TIER: &str = "lightweight_prose_intake";
+
+/// Derives an idempotency key for one row of a batch from a request key and a
+/// per-row discriminator suffix.
+///
+/// The suffix is reserved first and the base is truncated on a character
+/// boundary to the room that remains, so a legal base key plus a derived suffix
+/// always fits [`MAX_IDEMPOTENCY_KEY_LEN`] instead of being refused as too
+/// large. Only a suffix that leaves no room for even one character of the base
+/// is refused, because a key that lost its base no longer names the request it
+/// derives from. A base longer than the remaining room keeps only its head, so
+/// two over-long bases that share that head and the same suffix derive one key.
+pub(crate) fn derived_idempotency_key(base: &str, suffix: &str) -> Result<String> {
+    fn too_large(actual: usize, max: usize) -> CoveyError {
+        CoveyError::InputTooLarge {
+            field: "idempotency_key".to_owned(),
+            actual,
+            max,
+        }
+    }
+    let max = MAX_IDEMPOTENCY_KEY_LEN;
+    let actual = base.len().saturating_add(suffix.len());
+    let budget = max
+        .checked_sub(suffix.len())
+        .ok_or_else(|| too_large(actual, max))?;
+    let mut key = String::with_capacity(base.len().min(budget) + suffix.len());
+    for character in base.chars() {
+        if key.len() + character.len_utf8() > budget {
+            break;
+        }
+        key.push(character);
+    }
+    if key.is_empty() {
+        return Err(too_large(actual, max));
+    }
+    key.push_str(suffix);
+    Ok(key)
+}
 
 impl Covey {
     /// Imports a confirmed lightweight prose preview as a Covey meta-task with available work.
@@ -209,10 +244,10 @@ fn import_prose_tx(
             routing_key: routing_key.clone(),
             evidence_policy: crate::model::EvidencePolicy::Required,
             depends_on: Vec::new(),
-            idempotency_key: crate::model::IdempotencyKey::parse(format!(
-                "{}:create-subtask:{index}",
-                req.idempotency_key.as_str()
-            ))?,
+            idempotency_key: crate::model::IdempotencyKey::parse(derived_idempotency_key(
+                req.idempotency_key.as_str(),
+                &format!(":create-subtask:{index}"),
+            )?)?,
         };
         let subtask_id = SubtaskId::parse(create_work_subtask_tx(tx, &create_req, now)?)?;
         tx.execute(
@@ -329,6 +364,10 @@ fn load_prose_current_work_tx(
 struct ProseSubtaskStateRow {
     subtask_id: SubtaskId,
     state: SubtaskState,
+    /// A repair follow-up of this subtask, directly or through a follow-up
+    /// chain, reached the state its own completion policy requires — the law
+    /// `store::DEPENDENCY_SATISFIED_SQL` states for a dependency edge.
+    repaired: bool,
 }
 
 #[derive(Debug)]
@@ -349,7 +388,8 @@ fn load_prose_subtask_states_tx(
     taskset_id: &ProseTasksetId,
 ) -> Result<Vec<ProseSubtaskStateRow>> {
     let mut stmt = tx.prepare(
-        r#"
+        format!(
+            r#"
         WITH RECURSIVE prose_scope(subtask_id) AS (
             SELECT subtask_id
             FROM prose_subtask_scope
@@ -359,12 +399,32 @@ fn load_prose_subtask_states_tx(
             FROM review_followup_subtasks followup
             JOIN prose_scope scope
               ON followup.source_subtask_id = scope.subtask_id
+        ),
+        repair_chain(source_subtask_id, subtask_id) AS (
+            SELECT followup.source_subtask_id, followup.followup_subtask_id
+            FROM review_followup_subtasks followup
+            JOIN prose_scope scope
+              ON scope.subtask_id = followup.source_subtask_id
+            UNION
+            SELECT chain.source_subtask_id, followup.followup_subtask_id
+            FROM review_followup_subtasks followup
+            JOIN repair_chain chain
+              ON followup.source_subtask_id = chain.subtask_id
         )
-        SELECT subtasks.subtask_id, subtasks.state
+        SELECT subtasks.subtask_id, subtasks.state, EXISTS (
+                   SELECT 1
+                   FROM repair_chain chain
+                   JOIN subtasks dep ON dep.subtask_id = chain.subtask_id
+                   WHERE chain.source_subtask_id = subtasks.subtask_id
+                     AND ({})
+               )
         FROM prose_scope
         JOIN subtasks ON subtasks.subtask_id = prose_scope.subtask_id
         ORDER BY subtasks.created_at ASC, subtasks.subtask_id ASC
         "#,
+            crate::store::DEPENDENCY_SATISFIED_SQL
+        )
+        .as_str(),
     )?;
     let rows = stmt.query_map(params![taskset_id.as_str()], |row| {
         let raw_state: String = row.get(1)?;
@@ -373,6 +433,7 @@ fn load_prose_subtask_states_tx(
             state: SubtaskState::from_str(raw_state.as_str()).map_err(|err| {
                 rusqlite::Error::FromSqlConversionFailure(1, Type::Text, err.into())
             })?,
+            repaired: row.get::<_, i64>(2)? != 0,
         })
     })?;
     collect_rows(rows)
@@ -479,18 +540,39 @@ fn load_prose_blockers_tx(
     collect_rows(rows)
 }
 
+/// A subtask that owes the batch nothing more: it applied, or it was sent back
+/// for changes and its repair follow-up chain landed them.
+fn prose_subtask_is_settled(row: &ProseSubtaskStateRow) -> bool {
+    row.state == SubtaskState::Applied
+        || (row.state == SubtaskState::ChangesRequested && row.repaired)
+}
+
+/// Projects one prose taskset's batch state from its rows.
+///
+/// Law: only live rows are evidence. A `superseded` review or queue row is
+/// history — it was replaced, so it neither keeps the batch in review nor holds
+/// it out of `applied`. A `changes_requested` subtask is repaired once a repair
+/// follow-up reached its own completion state (see
+/// [`ProseSubtaskStateRow::repaired`]), so a repaired batch is not stuck
+/// reporting `blocked` forever.
 fn classify_prose_current_work(
     subtasks: &[ProseSubtaskStateRow],
     queue_items: &[ProseQueueStateRow],
     reviews: &[ProseReviewStateRow],
     blockers: &[ProseCurrentWorkBlocker],
 ) -> (ProseCurrentWorkState, ProseCurrentWorkOwner) {
+    let live_queue_items = queue_items
+        .iter()
+        .filter(|row| row.state != ReadyQueueState::Superseded)
+        .collect::<Vec<_>>();
+    let live_reviews = reviews
+        .iter()
+        .filter(|row| row.state != ReviewState::Superseded)
+        .collect::<Vec<_>>();
     if !blockers.is_empty()
         || subtasks.iter().any(|row| {
-            matches!(
-                row.state,
-                SubtaskState::Blocked | SubtaskState::Abandoned | SubtaskState::ChangesRequested
-            )
+            matches!(row.state, SubtaskState::Blocked | SubtaskState::Abandoned)
+                || (row.state == SubtaskState::ChangesRequested && !row.repaired)
         })
     {
         return (
@@ -498,17 +580,15 @@ fn classify_prose_current_work(
             ProseCurrentWorkOwner::Operator,
         );
     }
-    if !queue_items.is_empty()
-        && queue_items
+    if !live_queue_items.is_empty()
+        && live_queue_items
             .iter()
             .all(|row| row.state == ReadyQueueState::Applied)
-        && subtasks
-            .iter()
-            .all(|row| row.state == SubtaskState::Applied)
+        && subtasks.iter().all(prose_subtask_is_settled)
     {
         return (ProseCurrentWorkState::Applied, ProseCurrentWorkOwner::Covey);
     }
-    if queue_items.iter().any(|row| {
+    if live_queue_items.iter().any(|row| {
         matches!(
             row.state,
             ReadyQueueState::Queued | ReadyQueueState::InFlight
@@ -522,7 +602,9 @@ fn classify_prose_current_work(
             ProseCurrentWorkOwner::SchedulerApply,
         );
     }
-    if reviews.iter().any(|row| row.state != ReviewState::Decided)
+    if live_reviews
+        .iter()
+        .any(|row| row.state != ReviewState::Decided)
         || subtasks.iter().any(|row| {
             matches!(
                 row.state,

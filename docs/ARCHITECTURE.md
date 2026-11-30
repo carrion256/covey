@@ -59,7 +59,14 @@ Covey is a small, correctness-critical coordination substrate. The architecture 
 - `src/queries.rs`
   Read-side row loading and deserialization helpers.
 - `src/validators.rs`
-  Transaction-scoped invariant checks and transition guards.
+  Transaction-scoped invariant checks and transition guards, including
+  `detach_subtask_claim_and_reservations_tx`: the one teardown a subtask's
+  terminal or rejected transition runs. It closes the held claim, clears the
+  owner session's `active_subtask_id`, releases the subtask's active
+  reservations with the overlaps they raised, and resets an in-progress review
+  round. The review, queue, release, abandon and meta-cancel paths call it; a
+  direct attempt receipt reaches the same state inline in
+  `ops/workflow/completion.rs`.
 - `src/overlap.rs`
   Reservation overlap normalization, lookup, and conflict recording logic.
 - `src/proof_apply.rs`
@@ -76,8 +83,9 @@ Covey is a small, correctness-critical coordination substrate. The architecture 
   where liveness is recorded: a first, successful run refreshes the acting
   session's heartbeat and extends the leases of the work and review claims
   that session holds, each by the duration stored on the claim, so no
-  operation module does this for itself. A cleanup claim is not extended: its
-  lease ends with the path reservations it was issued with.
+  operation module does this for itself. A cleanup claim is not extended by
+  liveness, and an explicit renewal is refused when it would outlive the
+  earliest lease of the path reservations the claim was issued with.
   This file should not grow back into the full API surface.
 
 ### Operation modules
@@ -95,13 +103,17 @@ All library mutations and read workflows hang off `Covey`, but the implementatio
   Default-profile and explicit-policy work creation. Both persist a resolved
   execution contract and emit the same typed `WorkSubtaskCreated` payload. A
   declared dependency must exist and must still be able to satisfy the claim
-  gate: a `failed` or `abandoned` dependency without a review follow-up is
-  refused, since the new subtask would wait on it for ever.
+  gate: a `failed` or `abandoned` dependency whose whole repair follow-up chain
+  is also failed or abandoned is refused, since the new subtask would wait on
+  it for ever.
 - `ops/workflow/lifecycle.rs`
   Exact-route claim selection plus the held-claim, lease, fence, start,
   release, and abandon lifecycle, and the retirement of available work that
   nobody holds. A claim request can ask for the start in the same transaction,
-  which appends `subtask_claimed` and then `subtask_started`.
+  which appends `subtask_claimed` and then `subtask_started`. Renewals stack
+  extensions on the current deadline but never push it past 30 days from the
+  lease clock, and never push a cleanup claim past its earliest reservation
+  lease.
 - `ops/workflow/completion.rs`
   Fenced direct-work success, retryable-failure, and terminal-failure receipts.
 - `ops/workflow/artifact_review.rs`
@@ -219,6 +231,15 @@ existing tasks as required-evidence tasks and retains append-only history,
 claim binding, and policy immutability. New ordinary API-created tasks use the
 simple default; raw SQL inserts retain the fail-closed `required` default.
 
+`permissive_landing` is a per-profile opt-in that is off by default. When a
+profile enables it, a reviewer holding a review claim may record an audit-only
+permissive landing receipt: the review is decided and the `canonical_apply`
+work subtask moves to `applied` with no ready-queue, apply-gate, or Authority
+settlement step. Recording one also requires a runtime attestation matching the
+reviewer's session and an applyable artifact kind (patch bundle, isolated
+commit ref, or tree bundle). The receipt is audit evidence, not settlement
+evidence.
+
 The CLI validates explicitly selected JSON configuration before opening the
 store. Creation flags may override profile defaults for new tasks; profiles
 are not organization-wide authorization policies. Resolved creation requests
@@ -279,10 +300,12 @@ NULL in every new column.
   and an `AFTER INSERT` trigger numbers every later row the same way, so a raw SQL
   insert, an import, and an API write are numbered alike. Every meta-task verb
   accepts either an id or a handle.
-- `meta complete` refuses a task that still has open subtasks and a task that is
-  already cancelled; `--closure` is accepted on both terminal verbs, and an
-  unspecified closure means `done` for complete and `dropped` for cancel. The
-  stored closure is the value the event payload carries.
+- `meta complete` refuses a task that still has open subtasks and a task that
+  already reached a terminal state, so a second completion cannot overwrite the
+  stored closure or record a transition that did not happen; `--closure` is
+  accepted on both terminal verbs, and an unspecified closure means `done` for
+  complete and `dropped` for cancel. The stored closure is the value the event
+  payload carries.
 - A refresh never reopens a completed task that has no subtasks, and whenever a
   refresh moves a task out of a terminal state it clears the closure. When the
   last open subtask of a task settles, the refresh completes the task in the
@@ -298,7 +321,11 @@ NULL in every new column.
 - Dedupe keys are principal-scoped (`meta_task_dedupe_keys`, one row per key
   per agent principal per task; migration 039). A submission under a key
   resolves to the principal's open task under it, the newest when several are
-  open, and then writes nothing: no task, no event, no idempotency row. A task
+  open, and files no task and no event; it records that answer under the
+  request's idempotency key, so a retry of the same request replays the hit
+  instead of resolving the key again, reporting the task's state as it reads
+  then. A submission that names the matched task in `supersedes` is not a hit:
+  it files its replacement and retires that task as any supersede does. A task
   that ended keeps its row for audit and never matches, so the key can file a
   new task.
 - `meta update` sets or clears `title`, `urgency`, and `due_on` in any task
@@ -366,10 +393,25 @@ governance records; the only empty tracker-core tables were `conflicts` and
 
 ## Verification Expectations
 
-Architectural changes in Covey should usually prove all of the following before being considered done:
+Architectural changes in Covey should usually prove all of the following before
+being considered done. CI runs these gates on every push and pull request, in
+the workspace-scoped forms:
 
 ```bash
-cargo fmt --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --all-targets
 ```
+
+Coverage is measured, not excluded: `src/` carries no `coverage(off)`
+attributes, and CI's `Engine coverage` job runs `cargo llvm-cov` over the
+workspace on every push to `main` (and on demand), refusing a report that omits
+`store.rs`, `ops/queue.rs`, an `ops/workflow` module, `ops/meta_task.rs` or
+`ops/session.rs`. A coverage number therefore always describes the engine, not
+just the data types.
+
+The engine's state machine is also driven for real, not only replayed from
+static traces: `tests/engine_state_machine.rs` instantiates `Covey` and pins
+the laws a trace cannot show — review-claim reclaim, supersede versus re-queue,
+publishing during a review, `ensure_session` after an exit, terminal review
+teardown, and the permissive-landing gate.

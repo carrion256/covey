@@ -96,6 +96,9 @@ impl EventPayload {
             EventType::ReadyQueueApplied => {
                 Self::ReadyQueueApplied(serde_json::from_str(payload_json)?)
             }
+            EventType::LandingReceiptRecorded => {
+                Self::LandingReceiptRecorded(serde_json::from_str(payload_json)?)
+            }
             EventType::ApplyWorktreeRecorded => {
                 Self::ApplyWorktreeRecorded(serde_json::from_str(payload_json)?)
             }

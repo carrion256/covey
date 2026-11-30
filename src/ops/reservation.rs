@@ -11,7 +11,7 @@ use crate::{
         conflict_resolution_state_name, reservation_state_name, scope_class_name,
     },
     overlap::{
-        find_overlapping_reservations_conn, find_overlapping_reservations_tx,
+        find_overlapping_reservations_conn_at, find_overlapping_reservations_tx,
         normalize_generated_members, normalize_scope_key, record_reservation_overlap_conflicts,
         resolve_reservation_overlap_conflicts,
     },
@@ -24,6 +24,14 @@ use crate::{
         ensure_reservation_transition, ensure_subtask_exists, require_role,
     },
 };
+
+/// Upper bound on how far a single renewal may push a reservation's deadline
+/// past the current lease tick.
+///
+/// Renewals stack onto the existing deadline, so without a ceiling a stream of
+/// renewals holds a scope forever. Thirty days is far beyond any real hold and
+/// still bounds the total.
+pub(crate) const MAX_RESERVATION_RENEWAL_HORIZON_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
 
 impl Covey {
     /// Creates an advisory reservation and records any overlap conflicts it surfaces.
@@ -64,6 +72,12 @@ impl Covey {
                         ),
                     )?;
                     let reservation_id = crate::model::make_id("reservation");
+                    let lease_deadline_ms = lease_now
+                        .checked_add(req.lease_duration_ms.get())
+                        .ok_or_else(|| CoveyError::InvalidLeaseDuration {
+                            field: "lease_duration_ms".to_owned(),
+                            provided: req.lease_duration_ms.get(),
+                        })?;
                     tx.execute(
                         r#"
                         INSERT INTO reservations (
@@ -75,7 +89,7 @@ impl Covey {
                             req.owner_subtask_id,
                             scope_class_name(req.scope_class()),
                             normalized_scope_key,
-                            lease_now + req.lease_duration_ms.get(),
+                            lease_deadline_ms,
                             reservation_state_name(ReservationState::Active),
                             now
                         ],
@@ -166,10 +180,9 @@ impl Covey {
                         lease_deadline,
                         ReservationState::Released,
                         created_at,
-                        crate::model::TimestampMs::parse(now)
-                            .expect("wall clock timestamps are non-negative"),
+                        crate::model::TimestampMs::parse(now)?,
                     )
-                    .expect("existing reservation scope remains valid after release");
+                    .map_err(|reason| CoveyError::InvalidObservabilityRow { reason })?;
                     append_session_event(
                         tx,
                         EventType::ReservationReleased,
@@ -222,8 +235,28 @@ impl Covey {
                             object_id: reservation.reservation_id.to_string(),
                         });
                     }
-                    let renewed_deadline =
-                        reservation.lease_deadline.get().max(lease_now) + req.extend_by_ms.get();
+                    let extension_ms = req.extend_by_ms.get();
+                    let renewed_deadline = reservation
+                        .lease_deadline
+                        .get()
+                        .max(lease_now)
+                        .checked_add(extension_ms)
+                        .ok_or_else(|| CoveyError::InvalidLeaseDuration {
+                            field: "extend_by_ms".to_owned(),
+                            provided: extension_ms,
+                        })?;
+                    let renewal_horizon = lease_now
+                        .checked_add(MAX_RESERVATION_RENEWAL_HORIZON_MS)
+                        .ok_or_else(|| CoveyError::InvalidLeaseDuration {
+                            field: "MAX_RESERVATION_RENEWAL_HORIZON_MS".to_owned(),
+                            provided: MAX_RESERVATION_RENEWAL_HORIZON_MS,
+                        })?;
+                    if renewed_deadline > renewal_horizon {
+                        return Err(CoveyError::InvalidLeaseDuration {
+                            field: "extend_by_ms beyond the renewal horizon".to_owned(),
+                            provided: extension_ms,
+                        });
+                    }
                     let updated = tx.execute(
                         "UPDATE reservations SET lease_deadline = ?2, updated_at = ?3 WHERE reservation_id = ?1 AND state = ?4",
                         params![
@@ -255,14 +288,12 @@ impl Covey {
                         scope_class,
                         scope_key,
                         generated_members,
-                        crate::model::LeaseDeadlineMs::parse(renewed_deadline)
-                            .expect("renewed lease deadlines are non-negative"),
+                        crate::model::LeaseDeadlineMs::parse(renewed_deadline)?,
                         ReservationState::Active,
                         created_at,
-                        crate::model::TimestampMs::parse(now)
-                            .expect("wall clock timestamps are non-negative"),
+                        crate::model::TimestampMs::parse(now)?,
                     )
-                    .expect("existing reservation scope remains valid after renewal");
+                    .map_err(|reason| CoveyError::InvalidObservabilityRow { reason })?;
                     append_session_event(
                         tx,
                         EventType::ReservationRenewed,
@@ -303,8 +334,11 @@ impl Covey {
         }
         let candidate =
             OverlapCandidate::new(req.scope_class(), normalized_scope_key, normalized_members);
-        let result =
-            self.with_read_conn(|conn| find_overlapping_reservations_conn(conn, &candidate));
+        let wall_now = self.clock.wall_now_ms();
+        let result = self.with_read_conn(|conn| {
+            let lease_now = crate::store::effective_lease_now_read(conn, wall_now)?;
+            find_overlapping_reservations_conn_at(conn, &candidate, lease_now)
+        });
         self.log_operation(
             "find_overlapping_reservations",
             "system",
@@ -324,6 +358,7 @@ impl Covey {
     pub fn fetch_events(&self, after_seq: i64, limit: usize) -> Result<Vec<Event>> {
         let started_at = Instant::now();
         let result = self.with_read_conn(|conn| {
+            let limit = crate::store::limit_as_i64("fetch_events.limit", limit)?;
             let mut stmt = conn.prepare(
                 r#"
                 SELECT seq, event_type, object_type, object_id, actor_kind, session_token, payload_json, created_at
@@ -333,7 +368,7 @@ impl Covey {
                 LIMIT ?2
                 "#,
             )?;
-            let rows = stmt.query_map(params![after_seq, limit as i64], map_event)?;
+            let rows = stmt.query_map(params![after_seq, limit], map_event)?;
             collect_rows(rows)
         });
         self.log_operation("fetch_events", "system", started_at, &result, |events| {

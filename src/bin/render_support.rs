@@ -37,16 +37,109 @@ pub(crate) fn render_error(render_mode: OutputMode, report: &ReportableError) {
 }
 
 pub(crate) fn resolve_output_mode(raw_args: &[OsString]) -> OutputMode {
-    if raw_args.iter().any(|arg| arg == "--json") || !io::stdout().is_terminal() {
+    let root = parser_root();
+    let mut requested = false;
+    scan_command_line(&root, raw_args, |flag| requested |= flag == "--json");
+    if requested || !io::stdout().is_terminal() {
         OutputMode::Json
     } else {
         OutputMode::Human
     }
 }
 
+/// Whether the command line asks for the version line. `--version` and `-V`
+/// count only in flag position, so a flag value that spells one is not a
+/// request.
+pub(crate) fn version_requested(raw_args: &[OsString]) -> bool {
+    let root = parser_root();
+    let mut requested = false;
+    scan_command_line(&root, raw_args, |flag| {
+        requested |= flag == "--version" || flag == "-V";
+    });
+    requested
+}
+
+/// The declared parser, built so its arguments are final.
+fn parser_root() -> clap::Command {
+    let mut root = <Cli as clap::CommandFactory>::command();
+    root.build();
+    root
+}
+
+/// Walks the command line the way the parser reads it. `on_flag` sees every flag
+/// token in flag position, spelled without an inline value, and the return is
+/// the deepest subcommand the line names.
+///
+/// The token after a flag that takes a value is that flag's value when it does
+/// not look like an option, which is how clap reads one without
+/// `allow_hyphen_values`; `--` ends flag parsing; and the first token that is
+/// neither a flag nor a subcommand is a positional, which ends the walk.
+///
+/// ponytail: the parser declares no short flag, so a short flag that took a
+/// value would need the same skip.
+fn scan_command_line<'a>(
+    root: &'a clap::Command,
+    raw_args: &[OsString],
+    mut on_flag: impl FnMut(&str),
+) -> &'a clap::Command {
+    let mut command = root;
+    let mut tokens = raw_args.iter().skip(1).peekable();
+    while let Some(token) = tokens.next() {
+        let Some(token) = token.to_str() else {
+            continue;
+        };
+        if token == "--" {
+            break;
+        }
+        let Some(long) = token.strip_prefix("--") else {
+            if token.len() > 1 && token.starts_with('-') {
+                on_flag(token);
+                continue;
+            }
+            let Some(subcommand) = command.find_subcommand(token) else {
+                break;
+            };
+            command = subcommand;
+            continue;
+        };
+        let (flag, inline_value) = match long.split_once('=') {
+            Some((flag, _)) => (flag, true),
+            None => (long, false),
+        };
+        on_flag(&token[..2 + flag.len()]);
+        if !inline_value
+            && takes_value_anywhere(root, flag)
+            && !is_flag_token(tokens.peek().copied())
+        {
+            tokens.next();
+        }
+    }
+    command
+}
+
+/// Whether any command of the parser declares this long flag with a value.
+fn takes_value_anywhere(command: &clap::Command, long: &str) -> bool {
+    command
+        .get_arguments()
+        .any(|arg| arg.get_long() == Some(long) && arg.get_action().takes_values())
+        || command
+            .get_subcommands()
+            .any(|subcommand| takes_value_anywhere(subcommand, long))
+}
+
+/// Whether clap would read a token as an option rather than as a value. No
+/// argument sets `allow_hyphen_values`, so an option's value must not begin
+/// with `-`; a bare `-` names no option and stays a value.
+fn is_flag_token(token: Option<&OsString>) -> bool {
+    match token.and_then(|token| token.to_str()) {
+        Some(token) => token.len() > 1 && token.starts_with('-'),
+        None => false,
+    }
+}
+
 pub(crate) fn exit_code_for_clap_kind(kind: clap::error::ErrorKind) -> u8 {
     match kind {
-        clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion => 0,
+        clap::error::ErrorKind::DisplayHelp => 0,
         _ => 2,
     }
 }
@@ -404,26 +497,7 @@ impl HelpPayload {
 /// The command a help request names: the deepest subcommand on the command
 /// line. The value of a flag is skipped, so it is never read as a subcommand.
 fn help_target<'a>(root: &'a clap::Command, raw_args: &[OsString]) -> &'a clap::Command {
-    let mut command = root;
-    let mut tokens = raw_args.iter().skip(1);
-    while let Some(token) = tokens.next() {
-        let Some(token) = token.to_str() else {
-            continue;
-        };
-        if let Some(long) = token.strip_prefix("--") {
-            let takes_value = !long.contains('=')
-                && command
-                    .get_arguments()
-                    .find(|arg| arg.get_long() == Some(long))
-                    .is_some_and(|arg| arg.get_action().takes_values());
-            if takes_value {
-                tokens.next();
-            }
-        } else if let Some(subcommand) = command.find_subcommand(token) {
-            command = subcommand;
-        }
-    }
-    command
+    scan_command_line(root, raw_args, |_| {})
 }
 
 /// One command as the parser declares it: its own flags and its subcommands.
@@ -517,6 +591,23 @@ impl VersionPayload {
             version: env!("CARGO_PKG_VERSION"),
             commit: build_commit(),
             dirty: build_dirty(),
+        }
+    }
+}
+
+/// Render payload for a computed digest.
+#[derive(Serialize)]
+pub(crate) struct DigestPayload {
+    pub(crate) algorithm: &'static str,
+    pub(crate) digest: String,
+}
+
+impl DigestPayload {
+    /// A blake3 digest, spelled the way every digest the store records is.
+    pub(crate) fn blake3(digest: String) -> Self {
+        Self {
+            algorithm: "blake3",
+            digest,
         }
     }
 }
@@ -638,6 +729,15 @@ pub(crate) struct QueueClaimAck {
 pub(crate) struct QueueOpAck {
     pub(crate) operation: &'static str,
     pub(crate) queue_id: String,
+}
+/// Render payload for a recorded landing receipt: the queue item that landed,
+/// and the artifact and commit the record names.
+#[derive(Serialize)]
+pub(crate) struct LandingReceiptAck {
+    pub(crate) operation: &'static str,
+    pub(crate) queue_id: String,
+    pub(crate) artifact_digest: String,
+    pub(crate) landed_commit_oid: String,
 }
 
 #[derive(Serialize)]

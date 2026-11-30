@@ -8,7 +8,7 @@ use crate::model::{
     SubtaskId, TimestampMs, VerifierId,
 };
 use clap::Parser;
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, OpenFlags, Row, params};
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeStruct};
 use serde_json::{Map, Value};
 use std::{
@@ -24,6 +24,11 @@ use thiserror::Error;
 const REQUEST_SCHEMA: &str = "covey_apply_proof_verify_request";
 const SEAL_SCHEMA: &str = "mutai_covey_apply_proof_seal";
 const BATCH_SEAL_SCHEMA: &str = "mutai_covey_apply_proof_batch_seal.v1";
+
+/// Legacy sentinel written by migration 012 into rows that predate provider run ids.
+const MISSING_PROVIDER_RUN_ID: &str = "__covey_missing_provider_run_id__";
+/// Legacy issuer sentinel paired with [`MISSING_PROVIDER_RUN_ID`].
+const MISSING_PROVIDER_RUN_ID_ISSUER: &str = "__covey_missing_provider_run_id_issuer__";
 
 #[derive(Debug, Parser)]
 pub struct ApplyProofVerifyArgs {
@@ -45,6 +50,8 @@ pub struct ApplyProofVerifyArgs {
     queue_id: Option<QueueId>,
     #[arg(long = "reviewer-findings-digest")]
     reviewer_findings_digest: Option<FindingsDigest>,
+    /// Operator evidence naming the apply gate session. It is never read from the
+    /// evidence bundle, and a proof entry may not supply it.
     #[arg(long = "apply-gate-session-token")]
     apply_gate_session_token: Option<SessionToken>,
     #[arg(long, default_value = "mutai-rs")]
@@ -79,6 +86,13 @@ pub struct ApplyProofVerifyArgs {
     trusted_provider_run_id_issuer: Vec<ProviderRunIdIssuer>,
     #[arg(long = "forbidden-provider-run-id-issuer")]
     forbidden_provider_run_id_issuer: Vec<ProviderRunIdIssuer>,
+    /// Repeatable PEM files naming the only host keys accepted for runtime claims.
+    #[arg(long = "trusted-host-public-key-file", value_name = "PATH")]
+    trusted_host_public_key_file: Vec<PathBuf>,
+    /// Resolved pinned host public keys (PEM text). Filled from the files above or a
+    /// request file, and propagated to every batch child.
+    #[arg(skip)]
+    trusted_host_public_key_pem: Vec<String>,
     #[arg(long = "target-ref")]
     target_ref: Option<GitRef>,
     #[arg(long)]
@@ -103,6 +117,13 @@ pub struct ApplyProofBatchArgs {
     trusted_provider_run_id_issuer: Vec<ProviderRunIdIssuer>,
     #[arg(long = "forbidden-provider-run-id-issuer")]
     forbidden_provider_run_id_issuer: Vec<ProviderRunIdIssuer>,
+    /// Operator evidence naming the apply gate session. A batch proof entry may not
+    /// supply it; this flag is the only source.
+    #[arg(long = "apply-gate-session-token")]
+    apply_gate_session_token: Option<SessionToken>,
+    /// Repeatable PEM files naming the only host keys accepted for runtime claims.
+    #[arg(long = "trusted-host-public-key-file", value_name = "PATH")]
+    trusted_host_public_key_file: Vec<PathBuf>,
     #[arg(long = "enforce-promoted-mission-identity-contract")]
     enforce_promoted_mission_identity_contract: bool,
 }
@@ -111,6 +132,13 @@ pub struct ApplyProofBatchArgs {
 pub enum ApplyProofError {
     #[error("{message}")]
     Request {
+        message: String,
+        output: Option<PathBuf>,
+    },
+    /// Failure raised while verifying a batch manifest. The error seal is written with
+    /// the batch schema, never the single-proof schema.
+    #[error("{message}")]
+    Batch {
         message: String,
         output: Option<PathBuf>,
     },
@@ -128,13 +156,14 @@ impl ApplyProofError {
     #[must_use]
     pub fn output_path(&self) -> Option<PathBuf> {
         match self {
-            Self::Request { output, .. } => output.clone(),
+            Self::Request { output, .. } | Self::Batch { output, .. } => output.clone(),
             Self::Io(_) | Self::Json(_) | Self::Sqlite(_) | Self::Verification(_) => None,
         }
     }
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct VerifyRequestFile {
     schema: Option<String>,
     repo: Option<PathBuf>,
@@ -162,6 +191,7 @@ struct VerifyRequestFile {
     require_provider_run_ids: Option<bool>,
     trusted_provider_run_id_issuer: Option<Vec<ProviderRunIdIssuer>>,
     forbidden_provider_run_id_issuer: Option<Vec<ProviderRunIdIssuer>>,
+    trusted_host_public_key_pem: Option<Vec<String>>,
     target_ref: Option<GitRef>,
     output: Option<PathBuf>,
 }
@@ -193,6 +223,8 @@ struct VerifyRequest {
     require_provider_run_ids: bool,
     trusted_provider_run_id_issuer: Vec<ProviderRunIdIssuer>,
     forbidden_provider_run_id_issuer: Vec<ProviderRunIdIssuer>,
+    trusted_host_public_key_pem: Vec<String>,
+    request_file_pins_configured: bool,
     target_ref: Option<GitRef>,
     output: PathBuf,
 }
@@ -1461,6 +1493,13 @@ impl ProviderRunProofIdentity {
         provider_run_id: Option<String>,
         provider_run_id_issuer: Option<String>,
     ) -> Result<Option<Self>, ApplyProofError> {
+        // Law: migration 012 backfills a sentinel pair into rows that predate provider
+        // run identity. The sentinel is absence of evidence, so it is normalised to
+        // None (mirroring RuntimeAttestation in src/model/records.rs) instead of being
+        // parsed as a ProviderRunId; a half-sentinel pair is refused.
+        let provider_run_id = provider_run_id.filter(|value| value != MISSING_PROVIDER_RUN_ID);
+        let provider_run_id_issuer =
+            provider_run_id_issuer.filter(|value| value != MISSING_PROVIDER_RUN_ID_ISSUER);
         let provider_run_id = parse_optional_runtime_field(provider_run_id, "provider_run_id")?;
         let provider_run_id_issuer =
             parse_optional_runtime_field(provider_run_id_issuer, "provider_run_id_issuer")?;
@@ -1666,6 +1705,7 @@ pub fn apply_proof_contract() -> Value {
         "success_file",
         "success_text",
         "target_ref",
+        "trusted_host_public_key_pem",
         "trusted_provider_run_id_issuer",
         "verdict_digest",
         "verdict_file",
@@ -1701,6 +1741,7 @@ pub fn apply_proof_contract() -> Value {
                 ("require_provider_run_ids", Value::Bool(false)),
                 ("trusted_provider_run_id_issuer", Value::Array(Vec::new())),
                 ("forbidden_provider_run_id_issuer", Value::Array(Vec::new())),
+                ("trusted_host_public_key_pem", Value::Array(Vec::new())),
             ]),
         ),
         (
@@ -1769,7 +1810,9 @@ fn verify_apply_request(req: &VerifyRequest) -> Result<Value, ApplyProofError> {
         "missing reviewer findings digest",
     )?;
 
-    let conn = Connection::open(&req.covey_db)?;
+    // Law: replay only reads Covey state; a read-write handle would let a verifier
+    // mutate the database it is verifying.
+    let conn = Connection::open_with_flags(&req.covey_db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let artifact = load_artifact(&conn, artifact_digest.as_str())?;
     let review = load_review(&conn, review_id.as_str())?;
     let queue = load_queue(&conn, queue_id.as_str())?;
@@ -1803,20 +1846,19 @@ fn verify_apply_request(req: &VerifyRequest) -> Result<Value, ApplyProofError> {
     };
     let producer = load_session(&conn, artifact.produced_by_session.as_str())?;
     let reviewer = load_session(&conn, &review.reviewer_session)?;
-    let apply_gate_session_token = match &req.apply_gate_session_token {
-        Some(token) => token.clone(),
-        None => parse_proof_field(
-            required_string(
-                &read_json(&req.evidence_dir.join("apply-gate-identity.json"))?,
-                "session_token",
-            )?,
-            "session_token",
-        )?,
+    // Law: the apply gate token is operator evidence, never bundle evidence. It
+    // arrives only from the typed request option; nothing under the evidence dir may
+    // name its own gate, so a tampered bundle cannot mint the gate link.
+    let apply_gate = match &req.apply_gate_session_token {
+        Some(token) => Some(load_session(&conn, token.as_str())?),
+        None => None,
     };
-    let apply_gate = load_session(&conn, apply_gate_session_token.as_str())?;
     let producer_attestation = load_runtime_attestation(&conn, &producer.session_token)?;
     let reviewer_attestation = load_runtime_attestation(&conn, &reviewer.session_token)?;
-    let apply_gate_attestation = load_runtime_attestation(&conn, &apply_gate.session_token)?;
+    let apply_gate_attestation = apply_gate
+        .as_ref()
+        .map(|session| load_runtime_attestation(&conn, &session.session_token))
+        .transpose()?;
 
     let artifact_file = req.evidence_dir.join(req.artifact_file.as_str());
     let verdict_file = req.evidence_dir.join(req.verdict_file.as_str());
@@ -1825,6 +1867,19 @@ fn verify_apply_request(req: &VerifyRequest) -> Result<Value, ApplyProofError> {
     let mut forbidden_issuers = normalized_set(&req.forbidden_provider_run_id_issuer);
 
     let mut checks = BTreeMap::new();
+    // Law: pinned host keys come only from operator flags. A request document
+    // supplies pins alongside the evidence it describes, so in-file pins are refused
+    // here and never merged into the trusted set.
+    checks.insert(
+        "trusted_host_public_key_pem_request_file_rejected".into(),
+        !req.request_file_pins_configured,
+    );
+    // Law: an absent gate token is a named blocker, so the seal reports
+    // accepted:false instead of loading a session the bundle chose.
+    checks.insert(
+        "apply_gate_session_token_missing".into(),
+        apply_gate.is_some(),
+    );
     checks.insert(
         "artifact_digest_matches_expected".into(),
         artifact.artifact_digest == artifact_digest,
@@ -1905,7 +1960,9 @@ fn verify_apply_request(req: &VerifyRequest) -> Result<Value, ApplyProofError> {
         );
         checks.insert(
             "apply_verification_recorded_by_apply_gate".into(),
-            apply.recorded_by_session == apply_gate.session_token,
+            apply_gate
+                .as_ref()
+                .is_some_and(|gate| apply.recorded_by_session == gate.session_token),
         );
         checks.insert(
             "apply_verification_verdict_digest_matches_file".into(),
@@ -1949,7 +2006,9 @@ fn verify_apply_request(req: &VerifyRequest) -> Result<Value, ApplyProofError> {
     );
     checks.insert(
         "apply_gate_role_verified".into(),
-        apply_gate.role == SessionRole::ApplyGate,
+        apply_gate
+            .as_ref()
+            .is_some_and(|gate| gate.role == SessionRole::ApplyGate),
     );
     checks.insert(
         "worker_runtime_attestation_matches".into(),
@@ -1961,7 +2020,10 @@ fn verify_apply_request(req: &VerifyRequest) -> Result<Value, ApplyProofError> {
     );
     checks.insert(
         "apply_gate_runtime_attestation_matches".into(),
-        attestation_matches(&apply_gate, &apply_gate_attestation),
+        apply_gate
+            .as_ref()
+            .zip(apply_gate_attestation.as_ref())
+            .is_some_and(|(session, attestation)| attestation_matches(session, attestation)),
     );
     checks.insert(
         "worker_reviewer_principals_differ".into(),
@@ -1969,11 +2031,15 @@ fn verify_apply_request(req: &VerifyRequest) -> Result<Value, ApplyProofError> {
     );
     checks.insert(
         "worker_apply_gate_principals_differ".into(),
-        producer.agent_principal_id != apply_gate.agent_principal_id,
+        apply_gate
+            .as_ref()
+            .is_some_and(|gate| producer.agent_principal_id != gate.agent_principal_id),
     );
     checks.insert(
         "reviewer_apply_gate_principals_differ".into(),
-        reviewer.agent_principal_id != apply_gate.agent_principal_id,
+        apply_gate
+            .as_ref()
+            .is_some_and(|gate| reviewer.agent_principal_id != gate.agent_principal_id),
     );
     checks.insert(
         "worker_reviewer_runtime_refs_differ".into(),
@@ -1981,11 +2047,15 @@ fn verify_apply_request(req: &VerifyRequest) -> Result<Value, ApplyProofError> {
     );
     checks.insert(
         "worker_apply_gate_runtime_refs_differ".into(),
-        runtime_ref(&producer_attestation) != runtime_ref(&apply_gate_attestation),
+        apply_gate_attestation.as_ref().is_some_and(|attestation| {
+            runtime_ref(&producer_attestation) != runtime_ref(attestation)
+        }),
     );
     checks.insert(
         "reviewer_apply_gate_runtime_refs_differ".into(),
-        runtime_ref(&reviewer_attestation) != runtime_ref(&apply_gate_attestation),
+        apply_gate_attestation.as_ref().is_some_and(|attestation| {
+            runtime_ref(&reviewer_attestation) != runtime_ref(attestation)
+        }),
     );
     checks.insert(
         "worker_reviewer_transcript_digests_differ".into(),
@@ -1994,13 +2064,15 @@ fn verify_apply_request(req: &VerifyRequest) -> Result<Value, ApplyProofError> {
     );
     checks.insert(
         "worker_apply_gate_transcript_digests_differ".into(),
-        producer_attestation.command_transcript_digest
-            != apply_gate_attestation.command_transcript_digest,
+        apply_gate_attestation.as_ref().is_some_and(|attestation| {
+            producer_attestation.command_transcript_digest != attestation.command_transcript_digest
+        }),
     );
     checks.insert(
         "reviewer_apply_gate_transcript_digests_differ".into(),
-        reviewer_attestation.command_transcript_digest
-            != apply_gate_attestation.command_transcript_digest,
+        apply_gate_attestation.as_ref().is_some_and(|attestation| {
+            reviewer_attestation.command_transcript_digest != attestation.command_transcript_digest
+        }),
     );
     checks.insert(
         "reviewer_findings_file_digest_matches".into(),
@@ -2049,7 +2121,9 @@ fn verify_apply_request(req: &VerifyRequest) -> Result<Value, ApplyProofError> {
         );
         checks.insert(
             "apply_gate_observed_process_id".into(),
-            observed_process_id(&apply_gate_attestation),
+            apply_gate_attestation
+                .as_ref()
+                .is_some_and(observed_process_id),
         );
     }
 
@@ -2065,6 +2139,7 @@ fn verify_apply_request(req: &VerifyRequest) -> Result<Value, ApplyProofError> {
                 &req.evidence_dir.join("worker-runtime-claim.json"),
                 "worker",
                 &producer_attestation,
+                &req.trusted_host_public_key_pem,
             )?,
         );
         host_claims.insert(
@@ -2073,16 +2148,22 @@ fn verify_apply_request(req: &VerifyRequest) -> Result<Value, ApplyProofError> {
                 &req.evidence_dir.join("reviewer-runtime-claim.json"),
                 "reviewer",
                 &reviewer_attestation,
+                &req.trusted_host_public_key_pem,
             )?,
         );
-        host_claims.insert(
-            "apply_gate".to_owned(),
-            verify_host_signed_runtime_claim(
-                &req.evidence_dir.join("apply-gate-runtime-claim.json"),
-                "apply_gate",
-                &apply_gate_attestation,
-            )?,
-        );
+        // Law: with no operator gate token there is no gate session, so no gate claim
+        // can be verified; the missing-token blocker already fails the seal.
+        if let Some(attestation) = &apply_gate_attestation {
+            host_claims.insert(
+                "apply_gate".to_owned(),
+                verify_host_signed_runtime_claim(
+                    &req.evidence_dir.join("apply-gate-runtime-claim.json"),
+                    "apply_gate",
+                    attestation,
+                    &req.trusted_host_public_key_pem,
+                )?,
+            );
+        }
         checks.insert(
             "worker_host_signed_runtime_claim".into(),
             claim_accepted(host_claims.get("worker")),
@@ -2103,6 +2184,28 @@ fn verify_apply_request(req: &VerifyRequest) -> Result<Value, ApplyProofError> {
         checks.insert(
             "host_signed_runtime_claims_share_signer".into(),
             signers.len() == 1,
+        );
+        // Law: a host-signed claim only carries weight against an operator-pinned
+        // key. With no pin configured the request reports a blocker instead of a
+        // verdict that trusts whatever key the claim envelope carries.
+        checks.insert(
+            "host_signed_runtime_claim_public_key_pinned".into(),
+            !req.trusted_host_public_key_pem.is_empty(),
+        );
+        // Law: worker, reviewer and apply gate must be distinct provider runs;
+        // equal observed ids mean one run replayed under three roles. Absent ids are
+        // handled by the presence checks, not counted here as collisions.
+        checks.insert(
+            "worker_reviewer_provider_run_id_distinct".into(),
+            provider_run_ids_distinct(host_claims.get("worker"), host_claims.get("reviewer")),
+        );
+        checks.insert(
+            "worker_apply_gate_provider_run_id_distinct".into(),
+            provider_run_ids_distinct(host_claims.get("worker"), host_claims.get("apply_gate")),
+        );
+        checks.insert(
+            "reviewer_apply_gate_provider_run_id_distinct".into(),
+            provider_run_ids_distinct(host_claims.get("reviewer"), host_claims.get("apply_gate")),
         );
     }
     if require_provider_run_ids {
@@ -2148,39 +2251,64 @@ fn verify_apply_request(req: &VerifyRequest) -> Result<Value, ApplyProofError> {
         );
     }
 
-    let head = git(&req.repo, ["rev-parse", "HEAD"])?;
-    let mainline = git(&req.repo, ["rev-parse", req.mainline_ref.as_str()])?;
+    let head = git(
+        &req.repo,
+        ["rev-parse", "--verify", "--end-of-options", "HEAD"],
+    )?;
+    let head = git_revision_argument(&head, "HEAD")?.to_owned();
+    // Law: every revision reaches argv through the same guard, typed GitRef included,
+    // so whitespace or an option-shaped value can never split or redirect an argument.
+    let mainline_ref = git_revision_argument(req.mainline_ref.as_str(), "mainline-ref")?;
+    let mainline = git(
+        &req.repo,
+        ["rev-parse", "--verify", "--end-of-options", mainline_ref],
+    )?;
+    let mainline = git_revision_argument(&mainline, "mainline commit")?.to_owned();
     let merge_base = git(
         &req.repo,
-        ["merge-base", head.as_str(), req.mainline_ref.as_str()],
+        [
+            "merge-base",
+            "--end-of-options",
+            head.as_str(),
+            mainline.as_str(),
+        ],
     )?;
+    let merge_base = git_revision_argument(&merge_base, "merge-base")?.to_owned();
     checks.insert("head_reachable_from_mainline".into(), merge_base == head);
     checks.insert("mainline_matches_head".into(), mainline == head);
     let mut landing_summary = None;
     if landing_path.exists() {
         let commit_hash_claimed = landing.get("commit_hash").is_some();
-        let commit_hash = landing
-            .get("commit_hash")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
+        // Law: a present commit_hash must be one non-empty revision string; any other
+        // shape is a single named malformation, not three absent-or failures.
+        let (commit_hash_well_formed, commit_hash) = landing_commit_hash(&landing);
         checks.insert(
-            "landing_proof_commit_hash_absent_or_non_empty".into(),
-            !commit_hash_claimed || commit_hash.as_ref().is_some_and(|value| !value.is_empty()),
+            "landing_proof_commit_hash_malformed".into(),
+            commit_hash_well_formed,
         );
-        let resolved = commit_hash
-            .as_ref()
-            .and_then(|hash| git(&req.repo, ["rev-parse", hash.as_str()]).ok());
+        let resolved = match commit_hash.as_deref() {
+            Some(hash) => git(
+                &req.repo,
+                ["rev-parse", "--verify", "--end-of-options", hash],
+            )
+            .ok(),
+            None => None,
+        };
         checks.insert(
-            "landing_proof_commit_hash_absent_or_resolves".into(),
-            !commit_hash_claimed || resolved.is_some(),
+            "landing_proof_commit_hash_resolves".into(),
+            !commit_hash_well_formed || commit_hash.is_none() || resolved.is_some(),
         );
         checks.insert(
-            "landing_proof_commit_hash_absent_or_matches_head".into(),
-            !commit_hash_claimed || resolved.as_deref() == Some(head.as_str()),
+            "landing_proof_commit_hash_matches_head".into(),
+            !commit_hash_well_formed
+                || commit_hash.is_none()
+                || resolved.as_deref() == Some(head.as_str()),
         );
         checks.insert(
-            "landing_proof_commit_hash_absent_or_matches_mainline".into(),
-            !commit_hash_claimed || resolved.as_deref() == Some(mainline.as_str()),
+            "landing_proof_commit_hash_matches_mainline".into(),
+            !commit_hash_well_formed
+                || commit_hash.is_none()
+                || resolved.as_deref() == Some(mainline.as_str()),
         );
         landing_summary = Some(object([
             ("path", Value::String(landing_path.display().to_string())),
@@ -2202,11 +2330,23 @@ fn verify_apply_request(req: &VerifyRequest) -> Result<Value, ApplyProofError> {
     }
     let mut subject_commit = None;
     if let Some(subject_ref) = &req.subject_ref {
-        let subject = git(&req.repo, ["rev-parse", subject_ref.as_str()])?;
+        let subject_ref = git_revision_argument(subject_ref.as_str(), "subject-ref")?;
+        let subject = git(
+            &req.repo,
+            ["rev-parse", "--verify", "--end-of-options", subject_ref],
+        )?;
+        let subject = git_revision_argument(&subject, "subject commit")?.to_owned();
         let subject_merge_base = git(
             &req.repo,
-            ["merge-base", subject.as_str(), req.mainline_ref.as_str()],
+            [
+                "merge-base",
+                "--end-of-options",
+                subject.as_str(),
+                mainline_ref,
+            ],
         )?;
+        let subject_merge_base =
+            git_revision_argument(&subject_merge_base, "subject merge-base")?.to_owned();
         checks.insert(
             "subject_reachable_from_mainline".into(),
             subject_merge_base == subject,
@@ -2218,7 +2358,27 @@ fn verify_apply_request(req: &VerifyRequest) -> Result<Value, ApplyProofError> {
         git(&req.repo, ["status", "--short"])?.is_empty(),
     );
 
-    let blockers = check_blockers(&checks);
+    // Law: evidence hashing never follows symlinks and is depth-bounded; each refusal
+    // is recorded and named, so a planted link cannot hash host files into the seal.
+    let evidence_digests = file_digests(&req.evidence_dir, &req.output)?;
+    checks.insert(
+        "evidence_dir_contains_symlink".into(),
+        evidence_digests.refused_links.is_empty(),
+    );
+    checks.insert(
+        "evidence_dir_depth_exceeded".into(),
+        evidence_digests.refused_depth.is_empty(),
+    );
+    let mut blockers = check_blockers(&checks);
+    // Law: the artifact manifest path is a DB row value, so it is confined to the
+    // request repo and its failures are named blockers, never a silent fallback.
+    let mut base_tree_oid = None;
+    if blockers.is_empty() && apply_verification.is_some() {
+        match artifact_base_tree_oid(&req.repo, &artifact, mainline_ref)? {
+            BaseTreeOutcome::Resolved(tree_oid) => base_tree_oid = Some(tree_oid),
+            BaseTreeOutcome::Blocked(code) => blockers.push(Blocker::failed_check(code)),
+        }
+    }
     let mut manifest = object([
         ("schema", Value::String(SEAL_SCHEMA.into())),
         ("accepted", Value::Bool(blockers.is_empty())),
@@ -2253,7 +2413,12 @@ fn verify_apply_request(req: &VerifyRequest) -> Result<Value, ApplyProofError> {
                 ),
                 (
                     "apply_gate",
-                    serde_json::to_value(actor(&apply_gate, &apply_gate_attestation))?,
+                    match (&apply_gate, &apply_gate_attestation) {
+                        (Some(session), Some(attestation)) => {
+                            serde_json::to_value(actor(session, attestation))?
+                        }
+                        _ => Value::Null,
+                    },
                 ),
             ]),
         ),
@@ -2281,7 +2446,7 @@ fn verify_apply_request(req: &VerifyRequest) -> Result<Value, ApplyProofError> {
         ("blockers", serde_json::to_value(&blockers)?),
         (
             "evidence_files",
-            serde_json::to_value(file_digests(&req.evidence_dir, &req.output)?)?,
+            serde_json::to_value(&evidence_digests.files)?,
         ),
     ]);
     if let Some(summary) = landing_summary {
@@ -2302,20 +2467,34 @@ fn verify_apply_request(req: &VerifyRequest) -> Result<Value, ApplyProofError> {
             serde_json::to_value(host_claims)?,
         );
     }
+    if !evidence_digests.refused_links.is_empty() {
+        insert_object(
+            &mut manifest,
+            "evidence_refused_links",
+            strings(evidence_digests.refused_links.iter().map(String::as_str)),
+        );
+    }
+    if !evidence_digests.refused_depth.is_empty() {
+        insert_object(
+            &mut manifest,
+            "evidence_refused_depth",
+            strings(evidence_digests.refused_depth.iter().map(String::as_str)),
+        );
+    }
     if let Some(contract) = mission_contract {
         insert_object(&mut manifest, "mission_packet_identity_contract", contract);
     }
     if !trusted_issuers.is_empty() {
         insert_object(
             &mut manifest,
-            "trusted_provider_run_id_issuers",
+            "trusted_provider_run_id_issuer",
             strings(trusted_issuers.iter().map(String::as_str)),
         );
     }
     if !forbidden_issuers.is_empty() {
         insert_object(
             &mut manifest,
-            "forbidden_provider_run_id_issuers",
+            "forbidden_provider_run_id_issuer",
             strings(forbidden_issuers.iter().map(String::as_str)),
         );
     }
@@ -2329,15 +2508,11 @@ fn verify_apply_request(req: &VerifyRequest) -> Result<Value, ApplyProofError> {
         "seal_digest",
         Value::String(seal_digest.to_string()),
     );
-    if blockers.is_empty()
-        && let Some(apply) = &apply_verification
-    {
+    if let (Some(base_tree_oid), Some(apply)) = (base_tree_oid, &apply_verification) {
         let target_ref = req
             .target_ref
             .clone()
             .unwrap_or_else(|| req.mainline_ref.clone());
-        let base_tree_oid =
-            artifact_base_tree_oid(&req.repo, &artifact, req.mainline_ref.as_str())?;
         let auth = LandingAuthorization {
             schema_version: "codex_hook_landing_authorization.v1",
             queue_id: queue_id.clone(),
@@ -2369,20 +2544,28 @@ fn verify_apply_request(req: &VerifyRequest) -> Result<Value, ApplyProofError> {
     ]))
 }
 
-pub fn verify_apply_proof_batch(args: ApplyProofBatchArgs) -> Result<u8, ApplyProofError> {
+fn verify_apply_proof_batch_inner(args: ApplyProofBatchArgs) -> Result<u8, ApplyProofError> {
     let manifest_path = args.manifest.canonicalize()?;
     let output = absolute(&args.output)?;
-    let seal_dir = args
-        .seal_dir
-        .clone()
-        .map(|path| absolute(&path))
-        .transpose()?
-        .unwrap_or_else(|| {
-            output.with_file_name(format!(
-                "{}-seals",
-                output.file_stem().unwrap().to_string_lossy()
-            ))
-        });
+    let seal_dir = match args.seal_dir.clone() {
+        Some(path) => absolute(&path)?,
+        None => {
+            // Law: --output may be a path with no stem (`..`, `/`); the default seal
+            // directory is a typed refusal, never a panic on operator input.
+            let stem = output
+                .file_stem()
+                .filter(|stem| !stem.is_empty())
+                .ok_or_else(|| {
+                    ApplyProofError::Verification(format!(
+                        "--output {} has no file stem; pass --seal-dir",
+                        output.display()
+                    ))
+                })?
+                .to_string_lossy()
+                .into_owned();
+            output.with_file_name(format!("{stem}-seals"))
+        }
+    };
     fs::create_dir_all(&seal_dir)?;
     let request = read_json(&manifest_path)?;
     let proofs = request
@@ -2399,8 +2582,14 @@ pub fn verify_apply_proof_batch(args: ApplyProofBatchArgs) -> Result<u8, ApplyPr
         ));
     }
     let mut results = Vec::new();
+    // Law: pins come from the operator flags only, resolved once before any proof is
+    // verified, so an unreadable pin file aborts the batch and a manifest cannot pin
+    // itself.
+    let trusted_host_public_key_pem =
+        read_trusted_host_public_key_files(&args.trusted_host_public_key_file)?;
     for proof in proofs {
         let proof_id = required_string(proof, "id")?;
+        proof_id_component(&proof_id)?;
         let child_output = seal_dir.join(format!("{proof_id}.seal.json"));
         let mut child_args = batch_child_args(proof, &child_output)?;
         if args.require_observed_process_ids {
@@ -2421,6 +2610,10 @@ pub fn verify_apply_proof_batch(args: ApplyProofBatchArgs) -> Result<u8, ApplyPr
         child_args
             .forbidden_provider_run_id_issuer
             .extend(args.forbidden_provider_run_id_issuer.clone());
+        child_args
+            .trusted_host_public_key_pem
+            .extend(trusted_host_public_key_pem.iter().cloned());
+        child_args.apply_gate_session_token = args.apply_gate_session_token.clone();
         let child_request = VerifyRequest::from_args(child_args)?;
         let summary = verify_apply_request(&child_request)?;
         let accepted = summary["accepted"].as_bool().unwrap_or(false);
@@ -2488,13 +2681,31 @@ pub fn verify_apply_proof_batch(args: ApplyProofBatchArgs) -> Result<u8, ApplyPr
     Ok(if accepted { 0 } else { 1 })
 }
 
+pub fn verify_apply_proof_batch(args: ApplyProofBatchArgs) -> Result<u8, ApplyProofError> {
+    // Law: a batch failure carries the batch schema, so a failed batch seal is never
+    // shaped like a single-proof seal.
+    let batch_output = absolute(&args.output).ok();
+    verify_apply_proof_batch_inner(args).map_err(|error| ApplyProofError::Batch {
+        output: batch_output.or_else(|| error.output_path()),
+        message: error.to_string(),
+    })
+}
+
 pub fn emit_apply_proof_error(error: ApplyProofError, output: Option<&Path>) -> u8 {
+    // Law: a failed batch writes the batch schema with an empty proofs list, so a
+    // batch seal can never be mistaken for a single-proof seal.
+    let is_batch = matches!(&error, ApplyProofError::Batch { .. });
+    let schema = if is_batch {
+        BATCH_SEAL_SCHEMA
+    } else {
+        SEAL_SCHEMA
+    };
     let code = match error {
         ApplyProofError::Request { ref message, .. } => ("request_invalid", message.clone()),
         other => ("proof_verification_error", other.to_string()),
     };
     let mut manifest = object([
-        ("schema", Value::String(SEAL_SCHEMA.into())),
+        ("schema", Value::String(schema.into())),
         ("accepted", Value::Bool(false)),
         (
             "blockers",
@@ -2504,6 +2715,9 @@ pub fn emit_apply_proof_error(error: ApplyProofError, output: Option<&Path>) -> 
             ])]),
         ),
     ]);
+    if is_batch {
+        insert_object(&mut manifest, "proofs", Value::Array(Vec::new()));
+    }
     let digest = blake3_prefixed_bytes(&canonical_json(&manifest));
     insert_object(&mut manifest, "seal_digest", Value::String(digest.clone()));
     if let Some(path) = output {
@@ -2529,6 +2743,7 @@ pub fn emit_apply_proof_error(error: ApplyProofError, output: Option<&Path>) -> 
 
 impl VerifyRequest {
     fn from_args(mut args: ApplyProofVerifyArgs) -> Result<Self, ApplyProofError> {
+        let mut request_file_pins_configured = false;
         if let Some(input) = &args.input {
             let file: VerifyRequestFile = serde_json::from_str(&fs::read_to_string(input)?)?;
             if let Some(schema) = &file.schema
@@ -2595,9 +2810,18 @@ impl VerifyRequest {
                 args.forbidden_provider_run_id_issuer =
                     file.forbidden_provider_run_id_issuer.unwrap_or_default();
             }
+            // Law: trust anchors are operator-only. Pins supplied by a request file
+            // are refused by name, never merged into the trusted set.
+            request_file_pins_configured = file
+                .trusted_host_public_key_pem
+                .is_some_and(|pins| !pins.is_empty());
             args.target_ref = args.target_ref.or(file.target_ref);
             args.output = args.output.or(file.output);
         }
+        args.trusted_host_public_key_pem
+            .extend(read_trusted_host_public_key_files(
+                &args.trusted_host_public_key_file,
+            )?);
         let output = require_path(args.output.clone(), "output")?;
         let error_output = Some(output.clone());
         Ok(Self {
@@ -2643,6 +2867,8 @@ impl VerifyRequest {
             require_provider_run_ids: args.require_provider_run_ids,
             trusted_provider_run_id_issuer: args.trusted_provider_run_id_issuer,
             forbidden_provider_run_id_issuer: args.forbidden_provider_run_id_issuer,
+            trusted_host_public_key_pem: args.trusted_host_public_key_pem,
+            request_file_pins_configured,
             target_ref: args.target_ref,
             output: absolute(&output)?,
         })
@@ -2758,18 +2984,87 @@ fn load_artifact(conn: &Connection, digest: &str) -> Result<ArtifactRow, ApplyPr
     .map_err(Into::into)
 }
 
+enum BaseTreeOutcome {
+    Resolved(String),
+    Blocked(&'static str),
+}
+
+/// Resolves the base tree oid named by the artifact manifest.
+///
+/// Law: `manifest_path` is a DB row value, not operator input, so it is confined to
+/// the request repo; an out-of-bundle path, or a manifest that exists but cannot be
+/// read or parsed, is a named blocker instead of a silent fallback.
 fn artifact_base_tree_oid(
     repo: &Path,
     artifact: &ArtifactRow,
     fallback_ref: &str,
-) -> Result<String, ApplyProofError> {
+) -> Result<BaseTreeOutcome, ApplyProofError> {
+    let repo = repo.canonicalize().map_err(|error| {
+        ApplyProofError::Verification(format!(
+            "repo {} is not canonicalizable: {error}",
+            repo.display()
+        ))
+    })?;
     let manifest_path = PathBuf::from(artifact.manifest_path.as_str());
-    let base_rev = read_json(&manifest_path)
-        .ok()
-        .and_then(|manifest| artifact_manifest_base_tree_rev(&manifest))
-        .unwrap_or_else(|| fallback_ref.to_owned());
-    let base_tree_rev = format!("{base_rev}^{{tree}}");
-    git(repo, ["rev-parse", base_tree_rev.as_str()])
+    let manifest_path = if manifest_path.is_absolute() {
+        manifest_path
+    } else {
+        repo.join(manifest_path)
+    };
+    let manifest_path = match manifest_path.canonicalize() {
+        Ok(path) => {
+            if !path.starts_with(&repo) {
+                return Ok(BaseTreeOutcome::Blocked(
+                    "manifest_artifact_path_outside_bundle",
+                ));
+            }
+            Some(path)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let outside = manifest_path
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+                || !manifest_path.starts_with(&repo);
+            if outside {
+                return Ok(BaseTreeOutcome::Blocked(
+                    "manifest_artifact_path_outside_bundle",
+                ));
+            }
+            None
+        }
+        Err(_) => return Ok(BaseTreeOutcome::Blocked("artifact_manifest_unreadable")),
+    };
+    let base_rev = match manifest_path {
+        Some(path) => {
+            let manifest = match fs::read_to_string(&path) {
+                Ok(text) => match serde_json::from_str::<Value>(&text) {
+                    Ok(manifest) => manifest,
+                    Err(_) => {
+                        return Ok(BaseTreeOutcome::Blocked("artifact_manifest_unreadable"));
+                    }
+                },
+                Err(_) => return Ok(BaseTreeOutcome::Blocked("artifact_manifest_unreadable")),
+            };
+            artifact_manifest_base_tree_rev(&manifest)
+        }
+        None => None,
+    }
+    .unwrap_or_else(|| fallback_ref.to_owned());
+    // Law: the artifact manifest is JSON text, so the revision is vetted before the
+    // tree suffix is appended and handed to rev-parse behind --end-of-options.
+    let base_tree_rev = format!(
+        "{}^{{tree}}",
+        git_revision_argument(&base_rev, "artifact manifest base_rev")?
+    );
+    Ok(BaseTreeOutcome::Resolved(git(
+        &repo,
+        [
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            base_tree_rev.as_str(),
+        ],
+    )?))
 }
 
 fn artifact_manifest_base_tree_rev(manifest: &Value) -> Option<String> {
@@ -3134,14 +3429,14 @@ fn attestation_matches(session: &SessionRow, attestation: &RuntimeAttestationRow
         && attestation.ended_at >= attestation.started_at
 }
 
-fn runtime_ref(attestation: &RuntimeAttestationRow) -> String {
-    if let Some(container_id) = attestation.container_id() {
-        return format!("container:{container_id}");
-    }
-    if let Some(process_id) = attestation.process_id() {
-        return format!("process:{process_id}");
-    }
-    String::new()
+/// Runtime identity tuple for actor separation.
+///
+/// Law: proof and engine must separate actors on the same value. This mirrors
+/// `RuntimeAttestation::runtime_ref()` in src/model/records.rs, which
+/// src/ops/queue.rs compares, so a process+container row is never mistaken for a
+/// container-only row that happens to share the container id.
+fn runtime_ref(attestation: &RuntimeAttestationRow) -> (Option<&str>, Option<&str>) {
+    (attestation.process_id(), attestation.container_id())
 }
 
 fn observed_process_id(attestation: &RuntimeAttestationRow) -> bool {
@@ -3166,6 +3461,7 @@ fn verify_host_signed_runtime_claim(
     path: &Path,
     actor_role: &str,
     attestation: &RuntimeAttestationRow,
+    trusted_pins: &[String],
 ) -> Result<Value, ApplyProofError> {
     let mut result = object([
         ("path", Value::String(path.display().to_string())),
@@ -3197,6 +3493,13 @@ fn verify_host_signed_runtime_claim(
         push_blocker(&mut result, "runtime_claim_signature_missing");
     }
     if !result["blockers"].as_array().unwrap().is_empty() {
+        return Ok(result);
+    }
+    // Law: the claim envelope carries its own public key, so a valid signature only
+    // proves self-consistency. The key must be byte-identical to an operator pin
+    // before the signature is even evaluated.
+    if !trusted_pins.iter().any(|pin| pin == public_key) {
+        push_blocker(&mut result, "runtime_claim_public_key_untrusted");
         return Ok(result);
     }
     let mut expected = runtime_claim_payload(actor_role, attestation);
@@ -3285,7 +3588,8 @@ fn openssl_verify_ed25519(
     payload: &[u8],
     signature_base64: &str,
 ) -> Result<bool, ApplyProofError> {
-    let root = make_temp_dir("mutai-runtime-claim-verify")?;
+    let workdir = TempWorkDir::create()?;
+    let root = workdir.path();
     let public_key_path = root.join("public.pem");
     let payload_path = root.join("payload.json");
     let signature_base64_path = root.join("signature.b64");
@@ -3293,7 +3597,8 @@ fn openssl_verify_ed25519(
     fs::write(&public_key_path, public_key)?;
     fs::write(&payload_path, payload)?;
     fs::write(&signature_base64_path, signature_base64)?;
-    let decode = Command::new("openssl")
+    let openssl = resolve_executable("openssl")?;
+    let decode = hardened_command(&openssl)
         .args([
             "base64",
             "-d",
@@ -3305,10 +3610,9 @@ fn openssl_verify_ed25519(
         ])
         .output()?;
     if !decode.status.success() {
-        let _ = fs::remove_dir_all(&root);
         return Ok(false);
     }
-    let verify = Command::new("openssl")
+    let verify = hardened_command(&openssl)
         .args([
             "pkeyutl",
             "-verify",
@@ -3322,7 +3626,6 @@ fn openssl_verify_ed25519(
             signature_path.to_str().unwrap(),
         ])
         .output()?;
-    let _ = fs::remove_dir_all(root);
     Ok(verify.status.success())
 }
 
@@ -3501,6 +3804,22 @@ fn mission_packet_identity_contract_checks(
 }
 
 fn batch_child_args(proof: &Value, output: &Path) -> Result<ApplyProofVerifyArgs, ApplyProofError> {
+    // Law: trust anchors come only from operator flags. A batch manifest that tries
+    // to pin a proof is refused, never silently ignored.
+    if proof.get("trusted_host_public_key_pem").is_some() {
+        return Err(ApplyProofError::Verification(
+            "batch proof entries must not supply trusted_host_public_key_pem; use --trusted-host-public-key-file"
+                .into(),
+        ));
+    }
+    // Law: the apply gate token is operator evidence. A bundle may not name its own
+    // gate; it must arrive on the batch command line.
+    if proof.get("apply_gate_session_token").is_some() {
+        return Err(ApplyProofError::Verification(
+            "batch proof entries must not supply apply_gate_session_token; use --apply-gate-session-token"
+                .into(),
+        ));
+    }
     Ok(ApplyProofVerifyArgs {
         input: None,
         repo: Some(PathBuf::from(required_string(proof, "repo")?)),
@@ -3526,10 +3845,7 @@ fn batch_child_args(proof: &Value, output: &Path) -> Result<ApplyProofVerifyArgs
             required_string(proof, "reviewer_findings_digest")?,
             "reviewer_findings_digest",
         )?),
-        apply_gate_session_token: Some(parse_proof_field(
-            required_string(proof, "apply_gate_session_token")?,
-            "apply_gate_session_token",
-        )?),
+        apply_gate_session_token: None,
         verifier: parse_proof_field(
             proof_string(proof, "verifier").unwrap_or_else(|| "mutai-rs".into()),
             "verifier",
@@ -3560,14 +3876,23 @@ fn batch_child_args(proof: &Value, output: &Path) -> Result<ApplyProofVerifyArgs
         require_observed_process_ids: proof_bool(proof, "require_observed_process_ids"),
         require_host_signed_runtime_claims: proof_bool(proof, "require_host_signed_runtime_claims"),
         require_provider_run_ids: proof_bool(proof, "require_provider_run_ids"),
-        trusted_provider_run_id_issuer: proof_issuer_list(
+        // Schema law: the request field is singular (`trusted_provider_run_id_issuer`);
+        // the plural list is the older manifest spelling. Read the singular field first
+        // and fall back to the plural only when the singular field is absent.
+        trusted_provider_run_id_issuer: proof_issuer_list_preferring_singular(
             proof,
+            "trusted_provider_run_id_issuer",
             "trusted_provider_run_id_issuers",
         )?,
-        forbidden_provider_run_id_issuer: proof_issuer_list(
+        forbidden_provider_run_id_issuer: proof_issuer_list_preferring_singular(
             proof,
+            "forbidden_provider_run_id_issuer",
             "forbidden_provider_run_id_issuers",
         )?,
+        // Pins come only from the operator flag on the batch command, never from a
+        // manifest written by the party being verified.
+        trusted_host_public_key_file: Vec::new(),
+        trusted_host_public_key_pem: Vec::new(),
         target_ref: proof_git_ref(proof, "target_ref")?,
         output: Some(output.to_path_buf()),
     })
@@ -3639,28 +3964,46 @@ fn claim_accepted(claim: Option<&Value>) -> bool {
         == Some(true)
 }
 
-fn provider_run_id_present(claim: Option<&Value>) -> bool {
+/// Provider run id read for the presence, issuer and distinctness checks.
+///
+/// Law: the migration-012 sentinel is a retained placeholder, not an observed id.
+/// It is refused by name here as well as at row construction, so no legacy row can
+/// satisfy a provider run requirement.
+fn claim_provider_run_id(claim: Option<&Value>) -> Option<&str> {
+    claim_provider_run_field(claim, "provider_run_id", MISSING_PROVIDER_RUN_ID)
+}
+
+fn claim_provider_run_id_issuer(claim: Option<&Value>) -> Option<&str> {
+    claim_provider_run_field(
+        claim,
+        "provider_run_id_issuer",
+        MISSING_PROVIDER_RUN_ID_ISSUER,
+    )
+}
+
+fn claim_provider_run_field<'a>(
+    claim: Option<&'a Value>,
+    field: &str,
+    sentinel: &str,
+) -> Option<&'a str> {
     if !claim_accepted(claim) {
-        return false;
+        return None;
     }
-    let payload = claim.and_then(|claim| claim.get("payload"));
-    payload
-        .and_then(|payload| payload.get("provider_run_id"))
+    claim
+        .and_then(|claim| claim.get("payload"))
+        .and_then(|payload| payload.get(field))
         .and_then(Value::as_str)
-        .is_some_and(|value| !value.trim().is_empty())
-        && payload
-            .and_then(|payload| payload.get("provider_run_id_issuer"))
-            .and_then(Value::as_str)
-            .is_some_and(|value| !value.trim().is_empty())
+        .filter(|value| !value.trim().is_empty())
+        .filter(|value| *value != sentinel)
+}
+
+fn provider_run_id_present(claim: Option<&Value>) -> bool {
+    claim_provider_run_id(claim).is_some() && claim_provider_run_id_issuer(claim).is_some()
 }
 
 fn provider_run_id_issuer_trusted(claim: Option<&Value>, trusted: &BTreeSet<String>) -> bool {
     provider_run_id_present(claim)
-        && claim
-            .and_then(|claim| claim.get("payload"))
-            .and_then(|payload| payload.get("provider_run_id_issuer"))
-            .and_then(Value::as_str)
-            .is_some_and(|issuer| trusted.contains(issuer))
+        && claim_provider_run_id_issuer(claim).is_some_and(|issuer| trusted.contains(issuer))
 }
 
 fn provider_run_id_issuer_not_forbidden(
@@ -3668,11 +4011,19 @@ fn provider_run_id_issuer_not_forbidden(
     forbidden: &BTreeSet<String>,
 ) -> bool {
     provider_run_id_present(claim)
-        && claim
-            .and_then(|claim| claim.get("payload"))
-            .and_then(|payload| payload.get("provider_run_id_issuer"))
-            .and_then(Value::as_str)
-            .is_some_and(|issuer| !forbidden.contains(issuer))
+        && claim_provider_run_id_issuer(claim).is_some_and(|issuer| !forbidden.contains(issuer))
+}
+
+/// Pairwise provider run separation.
+///
+/// Law: separation needs two observed ids that differ. Two absent ids are missing
+/// evidence, not a collision, so they never violate distinctness; the presence
+/// checks report absence on their own.
+fn provider_run_ids_distinct(left: Option<&Value>, right: Option<&Value>) -> bool {
+    match (claim_provider_run_id(left), claim_provider_run_id(right)) {
+        (Some(left), Some(right)) => left != right,
+        _ => true,
+    }
 }
 
 fn check_blockers(checks: &BTreeMap<String, bool>) -> Vec<Blocker> {
@@ -3694,35 +4045,127 @@ fn resolve_optional_file(evidence_dir: &Path, value: Option<&EvidenceFilePath>) 
     }
 }
 
-fn file_digests(root: &Path, output: &Path) -> Result<BTreeMap<String, String>, ApplyProofError> {
-    let mut files = BTreeMap::new();
-    visit_files(root, root, output, &mut files)?;
-    Ok(files)
+const MAX_EVIDENCE_TREE_DEPTH: usize = 32;
+
+struct EvidenceDigests {
+    files: BTreeMap<String, String>,
+    refused_links: Vec<String>,
+    refused_depth: Vec<String>,
+}
+
+/// Hashes the evidence tree and records every refusal.
+///
+/// Law: hashing never follows a symlink (a planted link would hash host files into
+/// the seal), recursion is depth-bounded, and each refusal is recorded so the seal
+/// names what it skipped.
+fn file_digests(root: &Path, output: &Path) -> Result<EvidenceDigests, ApplyProofError> {
+    let mut digests = EvidenceDigests {
+        files: BTreeMap::new(),
+        refused_links: Vec::new(),
+        refused_depth: Vec::new(),
+    };
+    visit_files(root, root, output, 0, &mut digests)?;
+    Ok(digests)
 }
 
 fn visit_files(
     root: &Path,
     dir: &Path,
     output: &Path,
-    files: &mut BTreeMap<String, String>,
+    depth: usize,
+    digests: &mut EvidenceDigests,
 ) -> Result<(), ApplyProofError> {
+    let relative = |path: &Path| {
+        path.strip_prefix(root)
+            .map(|relative| relative.display().to_string())
+            .unwrap_or_else(|_| path.display().to_string())
+    };
+    if depth >= MAX_EVIDENCE_TREE_DEPTH {
+        digests.refused_depth.push(relative(dir));
+        return Ok(());
+    }
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        if path.is_dir() {
-            visit_files(root, &path, output, files)?;
-        } else if path.is_file() && path != output {
-            files.insert(
-                path.strip_prefix(root).unwrap().display().to_string(),
-                blake3_file(&path)?,
-            );
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            digests.refused_links.push(relative(&path));
+        } else if file_type.is_dir() {
+            visit_files(root, &path, output, depth + 1, digests)?;
+        } else if file_type.is_file() && path != output {
+            digests.files.insert(relative(&path), blake3_file(&path)?);
         }
     }
     Ok(())
 }
 
+/// Resolves an executable against PATH, so git and openssl are pinned to one
+/// absolute path instead of an inherited lookup a caller can shadow.
+fn resolve_executable(name: &str) -> Result<PathBuf, ApplyProofError> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&path) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return candidate.canonicalize().map_err(ApplyProofError::from);
+        }
+    }
+    Err(ApplyProofError::Verification(format!(
+        "{name} executable not found on PATH"
+    )))
+}
+
+/// Command with an emptied environment and only the minimum each tool needs.
+///
+/// Law: the verifier trusts the object store and the signature it reads, so no
+/// inherited GIT_DIR, GIT_CONFIG, or HOME may reach the child, and PATH holds only
+/// the resolved executable's directory.
+fn hardened_command(executable: &Path) -> Command {
+    let mut command = Command::new(executable);
+    command.env_clear();
+    let path = executable
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    command.env("PATH", path);
+    command.env("HOME", "");
+    command
+}
+
+/// Reads the landing proof's `commit_hash`, refusing any present value that is not
+/// one non-empty revision string.
+///
+/// Law: a malformed claim is one named blocker, not three inconsistent absent-or
+/// failures, and nothing option-shaped reaches git.
+fn landing_commit_hash(landing: &Value) -> (bool, Option<String>) {
+    match landing.get("commit_hash") {
+        None => (true, None),
+        Some(Value::String(value))
+            if !value.is_empty()
+                && git_revision_argument(value, "landing-proof commit_hash").is_ok() =>
+        {
+            (true, Some(value.clone()))
+        }
+        Some(_) => (false, None),
+    }
+}
+
 fn git<const N: usize>(repo: &Path, args: [&str; N]) -> Result<String, ApplyProofError> {
-    let output = Command::new("git").args(args).current_dir(repo).output()?;
+    // Law: the verifier trusts this object store, so the child runs with an emptied
+    // environment, a PATH pinned to the resolved git, no refs replacement, no user or
+    // system config, and no prompt.
+    let executable = resolve_executable("git")?;
+    let output = hardened_command(&executable)
+        .arg("--no-replace-objects")
+        .args(args)
+        .current_dir(repo)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_PAGER", "cat")
+        .output()?;
     if !output.status.success() {
         return Err(ApplyProofError::Verification(
             String::from_utf8_lossy(&output.stderr).trim().to_owned(),
@@ -3911,22 +4354,132 @@ where
     )
 }
 
-fn make_temp_dir(prefix: &str) -> Result<PathBuf, ApplyProofError> {
-    let parent = if Path::new("/data/tmp").is_dir() {
-        PathBuf::from("/data/tmp")
+/// Unique scratch directory removed on every exit path: success, `?`, panic.
+///
+/// Law: verification scratch never lands in a predictable shared path, so a
+/// co-tenant cannot read or pre-create it, and no error path leaves key material
+/// behind. The name is `covey-apply-proof-{pid}-{nanos}` under the OS temp dir.
+struct TempWorkDir {
+    path: PathBuf,
+}
+
+impl TempWorkDir {
+    fn create() -> Result<Self, ApplyProofError> {
+        for _ in 0..4 {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|error| {
+                    ApplyProofError::Verification(format!(
+                        "system clock is before the Unix epoch: {error}"
+                    ))
+                })?
+                .as_nanos();
+            let path = std::env::temp_dir()
+                .join(format!("covey-apply-proof-{}-{nanos}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(ApplyProofError::Verification(
+            "could not create a unique apply-proof temp directory".into(),
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempWorkDir {
+    fn drop(&mut self) {
+        // Best effort: a verification verdict must not depend on cleanup success.
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Reads every `--trusted-host-public-key-file`, refusing an unreadable pin.
+///
+/// Law: pins are the only trust anchor for host-signed runtime claims, so a pin
+/// file that cannot be read must abort instead of shrinking the pin set to empty.
+fn read_trusted_host_public_key_files(paths: &[PathBuf]) -> Result<Vec<String>, ApplyProofError> {
+    paths
+        .iter()
+        .map(|path| {
+            fs::read_to_string(path).map_err(|error| {
+                ApplyProofError::Verification(format!(
+                    "trusted host public key file {} is unreadable: {error}",
+                    path.display()
+                ))
+            })
+        })
+        .collect()
+}
+
+/// Reads a batch issuer list from the singular field first, plural as fallback.
+///
+/// Law: the request schema names this field in the singular
+/// (`trusted_provider_run_id_issuer`). Manifests written before that rule used the
+/// plural spelling, which is accepted only when the singular field is absent.
+fn proof_issuer_list_preferring_singular(
+    proof: &Value,
+    singular: &str,
+    plural: &str,
+) -> Result<Vec<ProviderRunIdIssuer>, ApplyProofError> {
+    if proof.get(singular).is_some() {
+        proof_issuer_list(proof, singular)
     } else {
-        std::env::temp_dir()
-    };
-    let dir = parent.join(format!(
-        "{prefix}.{}.{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&dir)?;
-    Ok(dir)
+        proof_issuer_list(proof, plural)
+    }
+}
+
+/// Refuses revision-like text that git would parse as an option.
+///
+/// Law: `commit_hash`, `base_rev` and `baseline_tree` arrive as JSON/manifest text,
+/// never through the typed `GitRef` parse. A leading '-' would make git read the
+/// value as a flag, so it is refused here, and every revision argument is
+/// additionally fenced by `--end-of-options`.
+fn git_revision_argument<'a>(value: &'a str, field: &str) -> Result<&'a str, ApplyProofError> {
+    if value.is_empty() {
+        return Err(ApplyProofError::Verification(format!(
+            "{field} must not be empty"
+        )));
+    }
+    if value.starts_with('-') {
+        return Err(ApplyProofError::Verification(format!(
+            "{field} must not start with '-': git would parse it as an option"
+        )));
+    }
+    if value
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(ApplyProofError::Verification(format!(
+            "{field} must not contain whitespace or control characters"
+        )));
+    }
+    Ok(value)
+}
+
+/// Refuses a batch proof id that is not one plain seal-file stem.
+///
+/// Law: the proof id is joined into a seal path, so it is restricted to
+/// `[A-Za-z0-9._-]` and must not be `.` or `..`; it can therefore carry no path
+/// separator and cannot escape the seal directory.
+fn proof_id_component(proof_id: &str) -> Result<(), ApplyProofError> {
+    let valid = !proof_id.is_empty()
+        && proof_id != "."
+        && proof_id != ".."
+        && proof_id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'));
+    if !valid {
+        return Err(ApplyProofError::Verification(format!(
+            "batch proof id {proof_id:?} must be one plain seal stem matching [A-Za-z0-9._-]"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3964,6 +4517,8 @@ mod tests {
             trusted_provider_run_id_issuer: Vec::new(),
             forbidden_provider_run_id_issuer: Vec::new(),
             target_ref: None,
+            trusted_host_public_key_file: Vec::new(),
+            trusted_host_public_key_pem: Vec::new(),
             output: Some(PathBuf::from("proof.json")),
         }
     }
@@ -4383,10 +4938,6 @@ mod tests {
             (
                 "reviewer_findings_digest",
                 Value::String("blake3:findings".into()),
-            ),
-            (
-                "apply_gate_session_token",
-                Value::String("session-apply".into()),
             ),
             ("mainline_ref", Value::String("main".into())),
             (
@@ -4841,8 +5392,327 @@ mod tests {
             .expect("old runtime rows without provider run columns remain observable");
         let value = serde_json::to_value(&row).expect("runtime row should serialize");
 
-        assert_eq!(runtime_ref(&row), "process:1234");
+        assert_eq!(runtime_ref(&row), (Some("1234"), None));
         assert_eq!(value["provider_run_id"], Value::Null);
         assert_eq!(value["provider_run_id_issuer"], Value::Null);
+    }
+
+    #[test]
+    fn provider_run_identity_refuses_legacy_sentinel_pair() {
+        let row = runtime_attestation_row(
+            Some("1234".into()),
+            None,
+            Some(MISSING_PROVIDER_RUN_ID.into()),
+            Some(MISSING_PROVIDER_RUN_ID_ISSUER.into()),
+        )
+        .expect("legacy sentinel pair is absence of evidence, not a parse error");
+
+        assert_eq!(row.provider_run_id(), None);
+        assert_eq!(row.provider_run_id_issuer(), None);
+    }
+
+    #[test]
+    fn provider_run_identity_refuses_half_sentinel_pair() {
+        let err = runtime_attestation_row(
+            Some("1234".into()),
+            None,
+            Some(MISSING_PROVIDER_RUN_ID.into()),
+            Some("provider-issuer-1".into()),
+        )
+        .expect_err("half-sentinel provider run identity must be refused");
+
+        assert!(err.to_string().contains("must include both id and issuer"));
+    }
+
+    #[test]
+    fn provider_run_ids_distinct_ignores_absent_ids() {
+        let claim = |id: Option<&str>| {
+            object([
+                ("accepted", Value::Bool(true)),
+                (
+                    "payload",
+                    object([
+                        ("provider_run_id", option_string(id.map(str::to_owned))),
+                        ("provider_run_id_issuer", Value::String("issuer-1".into())),
+                    ]),
+                ),
+            ])
+        };
+        let left = claim(Some("run-1"));
+        let right = claim(Some("run-2"));
+        let same = claim(Some("run-1"));
+        let absent = claim(None);
+        let sentinel = claim(Some(MISSING_PROVIDER_RUN_ID));
+
+        assert!(provider_run_ids_distinct(Some(&left), Some(&right)));
+        assert!(!provider_run_ids_distinct(Some(&left), Some(&same)));
+        assert!(provider_run_ids_distinct(Some(&left), Some(&absent)));
+        assert!(provider_run_ids_distinct(Some(&absent), Some(&absent)));
+        assert!(provider_run_ids_distinct(Some(&left), Some(&sentinel)));
+        assert!(provider_run_ids_distinct(None, None));
+    }
+
+    #[test]
+    fn batch_proof_id_rejects_path_escapes() {
+        for proof_id in [
+            "",
+            ".",
+            "..",
+            "../seal",
+            "a/b",
+            "a\\b",
+            "seal name",
+            "dir/../seal",
+        ] {
+            assert!(
+                proof_id_component(proof_id).is_err(),
+                "proof id {proof_id:?} must be refused"
+            );
+        }
+        for proof_id in ["proof-1", "proof_1", "proof.1", ".hidden"] {
+            assert!(
+                proof_id_component(proof_id).is_ok(),
+                "proof id {proof_id:?} must be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn git_revision_argument_rejects_option_shaped_text() {
+        assert!(git_revision_argument("-n1", "rev").is_err());
+        assert!(git_revision_argument("--output=/tmp/x", "rev").is_err());
+        assert!(git_revision_argument("", "rev").is_err());
+        assert!(git_revision_argument("main branch", "rev").is_err());
+        assert!(git_revision_argument("main\tbranch", "rev").is_err());
+        assert_eq!(
+            git_revision_argument("a03518e4", "rev").ok(),
+            Some("a03518e4")
+        );
+    }
+
+    #[test]
+    fn host_signed_claim_without_pin_is_untrusted() {
+        let row = runtime_attestation_row(Some("1234".into()), None, None, None)
+            .expect("valid runtime row");
+        let path = std::env::temp_dir().join(format!(
+            "covey-apply-proof-claim-test-{}.json",
+            std::process::id()
+        ));
+        fs::write(
+            &path,
+            serde_json::to_string(&object([
+                (
+                    "payload",
+                    object([("schema", Value::String("claim".into()))]),
+                ),
+                (
+                    "public_key_pem",
+                    Value::String("-----BEGIN PUBLIC KEY-----\nkey\n".into()),
+                ),
+                ("signature_base64", Value::String("c2ln".into())),
+            ]))
+            .expect("claim json"),
+        )
+        .expect("write claim");
+        let claim = verify_host_signed_runtime_claim(&path, "worker", &row, &[])
+            .expect("claim verification returns a result");
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(claim["accepted"], Value::Bool(false));
+        assert_eq!(
+            claim["blockers"],
+            Value::Array(vec![Value::String(
+                "runtime_claim_public_key_untrusted".into()
+            )])
+        );
+    }
+
+    #[test]
+    fn trusted_host_public_key_files_refuse_unreadable_pin() {
+        let missing = std::env::temp_dir().join(format!(
+            "covey-apply-proof-missing-pin-{}.pem",
+            std::process::id()
+        ));
+        let err = read_trusted_host_public_key_files(&[missing])
+            .expect_err("an unreadable pin file must abort");
+
+        assert!(err.to_string().contains("is unreadable"));
+    }
+
+    #[test]
+    fn verify_request_file_denies_unknown_and_plural_fields() {
+        // Law: the request schema is closed. A misspelled or plural policy field must
+        // fail decoding instead of silently dropping the allow/deny list.
+        let plural = serde_json::json!({
+            "schema": REQUEST_SCHEMA,
+            "trusted_provider_run_id_issuers": ["provider-authority"],
+        });
+        serde_json::from_value::<VerifyRequestFile>(plural)
+            .expect_err("the plural issuer spelling is not a request field");
+
+        let misspelled = serde_json::json!({
+            "schema": REQUEST_SCHEMA,
+            "trusted_provider_run_id_isuer": ["provider-authority"],
+        });
+        serde_json::from_value::<VerifyRequestFile>(misspelled)
+            .expect_err("an unknown request field must be refused at decode time");
+
+        let singular = serde_json::json!({
+            "schema": REQUEST_SCHEMA,
+            "trusted_provider_run_id_issuer": ["provider-authority"],
+            "trusted_host_public_key_pem": ["-----BEGIN PUBLIC KEY-----\nkey\n"],
+        });
+        let file = serde_json::from_value::<VerifyRequestFile>(singular)
+            .expect("singular policy fields are part of the request schema");
+
+        assert_eq!(
+            file.trusted_provider_run_id_issuer
+                .expect("issuer list present")
+                .len(),
+            1
+        );
+        assert_eq!(
+            file.trusted_host_public_key_pem
+                .expect("pin list present")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn batch_child_args_refuses_manifest_supplied_pins() {
+        let proof = object([(
+            "trusted_host_public_key_pem",
+            Value::Array(vec![Value::String(
+                "-----BEGIN PUBLIC KEY-----\nkey\n".into(),
+            )]),
+        )]);
+        let err = batch_child_args(&proof, Path::new("proof.json"))
+            .expect_err("a manifest may not pin its own host key");
+
+        assert!(err.to_string().contains("--trusted-host-public-key-file"));
+    }
+
+    #[test]
+    fn apply_gate_token_never_read_from_the_bundle() {
+        // Law: the gate token is operator evidence. Reintroducing a bundle file as its
+        // source would let a tampered evidence dir name its own gate.
+        let needle = ["apply-gate", "identity.json"].join("-");
+        assert!(!include_str!("proof_apply.rs").contains(&needle));
+    }
+
+    #[test]
+    fn batch_child_args_refuses_bundle_gate_token() {
+        let proof = object([(
+            "apply_gate_session_token",
+            Value::String("session-apply".into()),
+        )]);
+        let err = batch_child_args(&proof, Path::new("proof.json"))
+            .expect_err("a proof entry may not name its own apply gate");
+
+        assert!(err.to_string().contains("--apply-gate-session-token"));
+    }
+
+    #[test]
+    fn batch_output_without_stem_is_refused() {
+        let dir = std::env::temp_dir().join(format!(
+            "covey-apply-proof-output-test-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let manifest = dir.join("manifest.json");
+        fs::write(&manifest, "{}").expect("manifest");
+        let args = ApplyProofBatchArgs {
+            manifest: manifest.clone(),
+            output: PathBuf::from(".."),
+            seal_dir: None,
+            require_observed_process_ids: false,
+            require_host_signed_runtime_claims: false,
+            require_provider_run_ids: false,
+            trusted_provider_run_id_issuer: Vec::new(),
+            forbidden_provider_run_id_issuer: Vec::new(),
+            apply_gate_session_token: None,
+            trusted_host_public_key_file: Vec::new(),
+            enforce_promoted_mission_identity_contract: false,
+        };
+        let err = verify_apply_proof_batch(args).expect_err("output without a stem must refuse");
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            err.to_string().contains("no file stem"),
+            "unexpected: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn evidence_hashing_refuses_symlinks() {
+        let dir = std::env::temp_dir().join(format!(
+            "covey-apply-proof-symlink-test-{}",
+            std::process::id()
+        ));
+        let outside = dir.join("outside");
+        fs::create_dir_all(&outside).expect("outside dir");
+        fs::write(outside.join("host.txt"), "host bytes").expect("host file");
+        fs::write(dir.join("real.txt"), "real bytes").expect("real file");
+        std::os::unix::fs::symlink(outside.join("host.txt"), dir.join("planted.txt"))
+            .expect("symlink");
+        let digests = file_digests(&dir, &dir.join("seal.json")).expect("digests");
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(digests.files.contains_key("real.txt"));
+        assert!(!digests.files.contains_key("planted.txt"));
+        assert_eq!(digests.refused_links, vec!["planted.txt".to_owned()]);
+        assert!(digests.refused_depth.is_empty());
+    }
+
+    #[test]
+    fn batch_error_seal_uses_batch_schema() {
+        let path = std::env::temp_dir().join(format!(
+            "covey-apply-proof-batch-error-{}.json",
+            std::process::id()
+        ));
+        let code = emit_apply_proof_error(
+            ApplyProofError::Batch {
+                message: "batch refusal".into(),
+                output: Some(path.clone()),
+            },
+            Some(&path),
+        );
+        let seal: Value = serde_json::from_str(&fs::read_to_string(&path).expect("error seal"))
+            .expect("seal json");
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(code, 1);
+        assert_eq!(seal["schema"], Value::String(BATCH_SEAL_SCHEMA.into()));
+        assert_eq!(seal["proofs"], Value::Array(Vec::new()));
+        assert_eq!(seal["accepted"], Value::Bool(false));
+    }
+
+    #[test]
+    fn landing_commit_hash_is_one_revision_or_malformed() {
+        assert_eq!(
+            landing_commit_hash(&Value::Object(Map::new())),
+            (true, None::<String>)
+        );
+        assert_eq!(
+            landing_commit_hash(&object([
+                ("commit_hash", Value::String("a03518e4".into()),)
+            ])),
+            (true, Some("a03518e4".to_owned()))
+        );
+        for malformed in [
+            Value::Number(1.into()),
+            Value::Bool(true),
+            Value::Null,
+            Value::String(String::new()),
+            Value::String("  ".into()),
+            Value::String("-n1".into()),
+        ] {
+            assert_eq!(
+                landing_commit_hash(&object([("commit_hash", malformed)])),
+                (false, None::<String>)
+            );
+        }
     }
 }

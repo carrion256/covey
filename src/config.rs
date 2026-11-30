@@ -46,16 +46,27 @@ pub enum EvidencePolicy {
     Required,
 }
 
-/// Completion mode, routing lane, and evidence policy for newly created work.
+/// Completion mode, routing lane, evidence policy, and permissive-landing
+/// opt-in for newly created work.
 ///
-/// Omitted fields mean the simple flow (`direct`, `default` route,
-/// optional evidence), so `{}` is a valid simple-workflow profile.
+/// Omitted fields mean the simple flow (`direct`, `default` route, optional
+/// evidence, no permissive landing), so `{}` is a valid simple-workflow
+/// profile.
+///
+/// `permissive_landing` is the only field that enables a settlement shortcut:
+/// when true, a reviewer may record an audit-only permissive landing receipt
+/// that moves a `canonical_apply` work subtask to `applied` without the apply
+/// queue and Authority apply gate. It is off unless a profile turns it on, so
+/// the default profile and every profile that does not name it keep the full
+/// apply-gate boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkflowProfile {
     pub completion_policy: CompletionPolicy,
     pub routing_key: RoutingKey,
     pub evidence_policy: EvidencePolicy,
+    /// Whether reviewers may record permissive landing receipts (off by default).
+    pub permissive_landing: bool,
 }
 
 impl Default for WorkflowProfile {
@@ -65,6 +76,7 @@ impl Default for WorkflowProfile {
             routing_key: RoutingKey::parse(DEFAULT_ROUTING_KEY)
                 .expect("the default routing key is a valid routing key"),
             evidence_policy: EvidencePolicy::Optional,
+            permissive_landing: false,
         }
     }
 }

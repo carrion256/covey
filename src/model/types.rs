@@ -144,11 +144,16 @@ fn validate_manifest_path(
             "must not contain control characters",
         ));
     }
-    if value
-        .replace('\\', "/")
+    // A trailing separator, surrounding whitespace, or a differently cased
+    // spelling names the same file, so compare the normalized final segment.
+    let normalized = value
+        .trim()
+        .trim_end_matches(['/', '\\'])
+        .replace('\\', "/");
+    if normalized
         .split('/')
         .next_back()
-        .is_some_and(|segment| segment == "mission-packet.json")
+        .is_some_and(|segment| segment.trim().eq_ignore_ascii_case("mission-packet.json"))
     {
         return Err(CoveyTypeValidationError::new(
             field,
@@ -584,7 +589,7 @@ macro_rules! i64_newtype {
             type Output = i64;
 
             fn sub(self, rhs: i64) -> Self::Output {
-                self.0 - rhs
+                self.0.saturating_sub(rhs)
             }
         }
 
@@ -592,7 +597,7 @@ macro_rules! i64_newtype {
             type Output = i64;
 
             fn sub(self, rhs: $name) -> Self::Output {
-                self - rhs.0
+                self.saturating_sub(rhs.0)
             }
         }
 
@@ -600,8 +605,10 @@ macro_rules! i64_newtype {
             type Output = Self;
 
             fn add(self, rhs: i64) -> Self::Output {
-                Self::try_from(self.0 + rhs)
-                    .expect("validated integer newtype addition must preserve invariants")
+                // A sum the validator does not accept is a value this type
+                // cannot name, so report it instead of keeping the left value.
+                Self::try_from(self.0.saturating_add(rhs))
+                    .expect("integer newtype addition left the type's domain")
             }
         }
     };
@@ -1010,6 +1017,46 @@ mod tests {
         assert!(ArtifactManifestPath::try_from(String::new()).is_err());
         assert!(ArtifactManifestPath::try_from("manifest\n.json".to_owned()).is_err());
         assert!(ArtifactManifestPath::try_from("artifact bundle/manifest.json".to_owned()).is_ok());
+    }
+
+    #[test]
+    fn artifact_manifest_path_rejects_the_compiler_output_in_any_spelling() {
+        for path in [
+            "MISSION-PACKET.JSON",
+            "mission-packet.json/",
+            " mission-packet.json ",
+            "packets\\MISSION-PACKET.JSON",
+        ] {
+            assert!(
+                ArtifactManifestPath::try_from(path.to_owned()).is_err(),
+                "{path} names the compiler output"
+            );
+        }
+    }
+
+    #[test]
+    fn integer_newtype_arithmetic_saturates_instead_of_wrapping() {
+        let at_edge = TimestampMs::try_from(i64::MAX).expect("non-negative timestamp");
+        assert_eq!(at_edge + 1, at_edge, "addition saturates at the edge");
+        assert_eq!(at_edge - i64::MIN, i64::MAX, "subtraction saturates");
+        assert_eq!(i64::MAX - at_edge, 0, "narrowing subtraction saturates");
+        let outside_domain = std::panic::catch_unwind(|| {
+            super::SubtaskPriority::try_from(1000).expect("in range") + 1
+        })
+        .expect_err("a sum outside the type's domain must not return a value");
+        let message = outside_domain
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| outside_domain.downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        assert!(
+            message.contains("integer newtype addition left the type's domain"),
+            "unexpected panic message: {message}"
+        );
+        assert!(
+            std::panic::catch_unwind(|| FenceSeq::try_from(1).expect("positive") + (-1)).is_err(),
+            "a sum below the type's domain must panic too"
+        );
     }
 
     #[test]

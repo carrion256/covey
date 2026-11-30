@@ -1,5 +1,3 @@
-#![cfg_attr(coverage_nightly, coverage(off))]
-
 use std::time::Instant;
 
 use rusqlite::{OptionalExtension, Transaction, params};
@@ -18,15 +16,15 @@ use crate::{
     ops::queue::{
         enqueue_approved_subtask_for_apply_tx, record_direct_applied_openspec_archive_blocker_tx,
     },
-    queries::{load_artifact_tx, load_claim_tx, load_review_tx, load_session_tx, load_subtask_tx},
+    queries::{load_artifact_tx, load_review_tx, load_session_tx, load_subtask_tx},
     store::{append_session_event, refresh_meta_task_state},
     validators::{
         MAX_BASE_REV_LEN, MAX_DIGEST_LEN, MAX_OBJECT_ID_LEN, MAX_PATH_LEN,
-        clear_session_active_subtask, close_claim_and_detach, ensure_artifact_digest_unused,
+        detach_subtask_claim_and_reservations_tx, ensure_artifact_digest_unused,
         ensure_artifact_exists, ensure_length, ensure_meta_task_is_schedulable,
-        ensure_no_open_review_round, ensure_subtask_transition, require_active_session,
-        require_current_claim, require_role, require_session_can_claim_kind,
-        require_session_can_request_review, subtask_exists,
+        ensure_no_open_review_round, ensure_subtask_transition, ensure_transition,
+        require_active_session, require_current_claim, require_role, require_runtime_attestation,
+        require_session_can_claim_kind, require_session_can_request_review, subtask_exists,
     },
 };
 
@@ -126,17 +124,29 @@ impl Covey {
                         if existing.artifact_kind != req.artifact_kind
                             || existing.base_rev != req.base_rev
                             || existing.produced_by_subtask_id != subtask.subtask_id
+                            || existing.produced_by_session != req.session_token
+                            || existing.manifest_path != req.manifest_path
                             || existing.changed_paths_digest != req.changed_paths_digest
                         {
                             return Err(CoveyError::ArtifactDigestCollision {
                                 digest: req.artifact_digest.to_string(),
                             });
                         }
+                        supersede_open_reviews_tx(
+                            tx,
+                            subtask.subtask_id.as_str(),
+                            &subtask.meta_task_id,
+                            req.artifact_digest.as_str(),
+                            now,
+                        )?;
                         if subtask
                             .artifact_digest()
                             .is_some_and(|digest| digest == &req.artifact_digest)
                             && subtask.state() == SubtaskState::ArtifactPublished
                         {
+                            // A replay of the publication that is already the
+                            // subtask's artifact changes nothing and appends no
+                            // second `artifact_published` event.
                             return Ok(());
                         }
                         ensure_subtask_transition(
@@ -144,7 +154,7 @@ impl Covey {
                             subtask.state(),
                             SubtaskState::ArtifactPublished,
                         )?;
-                        tx.execute(
+                        let updated = tx.execute(
                             r#"
                             UPDATE subtasks
                             SET artifact_digest = ?2,
@@ -159,6 +169,22 @@ impl Covey {
                                 now,
                                 subtask_state_name(subtask.state())
                             ],
+                        )?;
+                        if updated != 1 {
+                            return Err(CoveyError::IllegalTransition {
+                                from: subtask.state().into(),
+                                to: SubtaskState::ArtifactPublished.into(),
+                                object: ObjectType::Subtask,
+                            });
+                        }
+                        append_session_event(
+                            tx,
+                            EventType::ArtifactPublished,
+                            ObjectType::Artifact,
+                            &req.artifact_digest,
+                            &req.session_token,
+                            &req,
+                            now,
                         )?;
                         return Ok(());
                     }
@@ -187,22 +213,12 @@ impl Covey {
                             now
                         ],
                     )?;
-                    tx.execute(
-                        r#"
-                        UPDATE reviews
-                        SET state = ?2, updated_at = ?3
-                        WHERE subtask_id = ?1
-                          AND artifact_digest != ?4
-                          AND state IN (?5, ?6)
-                        "#,
-                        params![
-                            subtask.subtask_id,
-                            review_state_name(ReviewState::Superseded),
-                            now,
-                            req.artifact_digest,
-                            review_state_name(ReviewState::Requested),
-                            review_state_name(ReviewState::InProgress)
-                        ],
+                    supersede_open_reviews_tx(
+                        tx,
+                        subtask.subtask_id.as_str(),
+                        &subtask.meta_task_id,
+                        req.artifact_digest.as_str(),
+                        now,
                     )?;
                     let updated = tx.execute(
                         r#"
@@ -487,6 +503,12 @@ impl Covey {
                         review_subtask.state(),
                         SubtaskState::Decided,
                     )?;
+                    detach_subtask_claim_and_reservations_tx(
+                        tx,
+                        review_subtask_id,
+                        ClaimState::Released,
+                        now,
+                    )?;
                     let subtask_updated = tx.execute(
                         "UPDATE subtasks SET state = ?2, current_claim_id = NULL, updated_at = ?3 WHERE subtask_id = ?1 AND current_claim_id = ?4 AND state = ?5",
                         params![
@@ -504,8 +526,6 @@ impl Covey {
                             object: ObjectType::Subtask,
                         });
                     }
-                    close_claim_and_detach(tx, &claim, ClaimState::Released, now)?;
-                    clear_session_active_subtask(tx, &req.session_token, now)?;
 
                     let artifact = load_artifact_tx(tx, review.artifact_digest())?;
                     require_review_policy(work_subtask.completion_policy(), "decide_review")?;
@@ -523,41 +543,20 @@ impl Covey {
                         ReviewVerdict::Blocked => SubtaskState::Blocked,
                     };
                     ensure_subtask_transition(work_subtask.kind(), work_subtask.state(), work_state)?;
-                    if work_state == SubtaskState::Completed {
-                        let producer_claim = work_subtask
-                            .current_claim_id()
-                            .map(|producer_claim_id| {
-                                load_claim_tx(tx, producer_claim_id.as_str())
-                            })
-                            .transpose()?;
-                        if let Some(producer_claim) = producer_claim {
-                            close_claim_and_detach(
-                                tx,
-                                &producer_claim,
-                                ClaimState::Released,
-                                now,
-                            )?;
-                            clear_session_active_subtask(
-                                tx,
-                                producer_claim.owner_session_token.as_str(),
-                                now,
-                            )?;
-                        }
-                        super::completion::release_active_reservations(
-                            tx,
-                            work_subtask.subtask_id.as_str(),
-                            now,
-                        )?;
-                    }
+                    detach_subtask_claim_and_reservations_tx(
+                        tx,
+                        work_subtask.subtask_id.as_str(),
+                        ClaimState::Released,
+                        now,
+                    )?;
                     let work_updated = tx.execute(
-                        "UPDATE subtasks SET state = ?2, current_claim_id = CASE WHEN ?6 THEN NULL ELSE current_claim_id END, updated_at = ?3 WHERE subtask_id = ?1 AND artifact_digest = ?4 AND state = ?5",
+                        "UPDATE subtasks SET state = ?2, current_claim_id = NULL, updated_at = ?3 WHERE subtask_id = ?1 AND artifact_digest = ?4 AND state = ?5",
                         params![
                             review.subtask_id(),
                             subtask_state_name(work_state),
                             now,
                             review.artifact_digest(),
                             subtask_state_name(work_subtask.state()),
-                            work_state == SubtaskState::Completed,
                         ],
                     )?;
                     if work_updated != 1 {
@@ -653,6 +652,10 @@ impl Covey {
     ///
     /// This bypasses Authority apply-gate settlement by design. The receipt is
     /// Covey audit evidence for permissive fleet mode, not settlement evidence.
+    ///
+    /// Three gates hold by default: the opened workflow profile must opt in
+    /// with `permissive_landing`, the reviewer must have a runtime attestation
+    /// matching its session, and the artifact kind must be applyable.
     pub fn record_permissive_landing_receipt(
         &self,
         req: RecordPermissiveLandingReceiptReq,
@@ -672,6 +675,15 @@ impl Covey {
                         &req.session_token,
                         &[SessionRole::Reviewer],
                     )?;
+                    if !self.workflow.permissive_landing {
+                        return Err(CoveyError::CompletionPolicyViolation {
+                            operation:
+                                "record_permissive_landing_receipt:permissive_landing_disabled"
+                                    .to_owned(),
+                            policy: CompletionPolicy::CanonicalApply,
+                        });
+                    }
+                    require_runtime_attestation(tx, &session)?;
                     ensure_length("review_id", &req.review_id, MAX_OBJECT_ID_LEN)?;
                     ensure_length("claim_id", &req.claim_id, MAX_OBJECT_ID_LEN)?;
                     ensure_length("artifact_digest", &req.artifact_digest, MAX_DIGEST_LEN)?;
@@ -716,6 +728,15 @@ impl Covey {
                     if work_subtask.completion_policy() != CompletionPolicy::CanonicalApply {
                         return Err(CoveyError::CompletionPolicyViolation {
                             operation: "record_permissive_landing_receipt".to_owned(),
+                            policy: work_subtask.completion_policy(),
+                        });
+                    }
+                    if !is_applyable_artifact_kind(artifact.artifact_kind) {
+                        return Err(CoveyError::CompletionPolicyViolation {
+                            operation: format!(
+                                "record_permissive_landing_receipt:{}",
+                                artifact_kind_name(artifact.artifact_kind)
+                            ),
                             policy: work_subtask.completion_policy(),
                         });
                     }
@@ -774,6 +795,12 @@ impl Covey {
                         review_subtask.state(),
                         SubtaskState::Decided,
                     )?;
+                    detach_subtask_claim_and_reservations_tx(
+                        tx,
+                        review_subtask_id,
+                        ClaimState::Released,
+                        now,
+                    )?;
                     let subtask_updated = tx.execute(
                         "UPDATE subtasks SET state = ?2, current_claim_id = NULL, updated_at = ?3 WHERE subtask_id = ?1 AND current_claim_id = ?4 AND state = ?5",
                         params![
@@ -791,16 +818,20 @@ impl Covey {
                             object: ObjectType::Subtask,
                         });
                     }
-                    close_claim_and_detach(tx, &claim, ClaimState::Released, now)?;
-                    clear_session_active_subtask(tx, &req.session_token, now)?;
 
                     ensure_subtask_transition(
                         work_subtask.kind(),
                         work_subtask.state(),
                         SubtaskState::Applied,
                     )?;
+                    detach_subtask_claim_and_reservations_tx(
+                        tx,
+                        work_subtask.subtask_id.as_str(),
+                        ClaimState::Released,
+                        now,
+                    )?;
                     let work_updated = tx.execute(
-                        "UPDATE subtasks SET state = ?2, updated_at = ?3 WHERE subtask_id = ?1 AND artifact_digest = ?4 AND state = ?5",
+                        "UPDATE subtasks SET state = ?2, current_claim_id = NULL, updated_at = ?3 WHERE subtask_id = ?1 AND artifact_digest = ?4 AND state = ?5",
                         params![
                             review.subtask_id(),
                             subtask_state_name(SubtaskState::Applied),
@@ -902,6 +933,8 @@ impl Covey {
                     let followup_ids = ensure_changes_requested_followup_blocks_tx(
                         tx,
                         req.session_token.as_str(),
+                        None,
+                        None,
                         now,
                     )?;
                     ChangesRequestedFollowupReconcileResult::new(followup_ids)
@@ -1053,12 +1086,23 @@ fn repair_followup_title(source_subtask_id: &str, scope: Option<&OpenSpecRepairS
     )
 }
 
+/// Ensures the changes-requested and blocked reviews of the requested scope
+/// have a repair follow-up, and returns the follow-up ids that were created or
+/// revived.
+///
+/// `routing_key` bounds the automatic revival to one lane, and `meta_task_id`
+/// to one meta task when given; `None` for the lane is the explicit
+/// reconciliation command, whose contract is the whole store. A claim on a
+/// lane never revives another lane's abandoned follow-up.
 pub(crate) fn ensure_changes_requested_followup_blocks_tx(
     tx: &Transaction<'_>,
     created_by_session: &str,
+    meta_task_id: Option<&str>,
+    routing_key: Option<&str>,
     now: i64,
 ) -> Result<Vec<String>> {
-    let mut revived_followup_subtask_ids = revive_abandoned_review_followups_tx(tx, now)?;
+    let mut revived_followup_subtask_ids =
+        revive_abandoned_review_followups_tx(tx, meta_task_id, routing_key, now)?;
     let mut stmt = tx.prepare(
         r#"
         SELECT r.review_id
@@ -1116,10 +1160,24 @@ pub(crate) fn ensure_changes_requested_followup_blocks_tx(
     Ok(revived_followup_subtask_ids)
 }
 
-fn revive_abandoned_review_followups_tx(tx: &Transaction<'_>, now: i64) -> Result<Vec<String>> {
+/// Revives repair follow-ups that were abandoned without an artifact, inside
+/// the requested scope only: a follow-up on `routing_key` when one is given,
+/// and on `meta_task_id` when one is given.
+///
+/// No event is appended: no existing `EventType` describes a subtask returning
+/// to `available`, and reusing a neighbouring kind would put a false action in
+/// the audit log. The revived ids are returned to the caller, and each touched
+/// meta task's derived state is refreshed so a task closed by its last settled
+/// subtask reopens.
+fn revive_abandoned_review_followups_tx(
+    tx: &Transaction<'_>,
+    meta_task_id: Option<&str>,
+    routing_key: Option<&str>,
+    now: i64,
+) -> Result<Vec<String>> {
     let mut stmt = tx.prepare(
         r#"
-        SELECT f.followup_subtask_id
+        SELECT f.followup_subtask_id, followup.meta_task_id
         FROM reviews r
         JOIN subtasks source ON source.subtask_id = r.subtask_id
         JOIN review_followup_subtasks f ON f.review_id = r.review_id
@@ -1132,6 +1190,8 @@ fn revive_abandoned_review_followups_tx(tx: &Transaction<'_>, now: i64) -> Resul
           AND followup.state = ?7
           AND followup.current_claim_id IS NULL
           AND followup.artifact_digest IS NULL
+          AND (?8 IS NULL OR followup.routing_key = ?8)
+          AND (?9 IS NULL OR followup.meta_task_id = ?9)
         ORDER BY followup.updated_at ASC, followup.subtask_id ASC
         "#,
     )?;
@@ -1144,14 +1204,18 @@ fn revive_abandoned_review_followups_tx(tx: &Transaction<'_>, now: i64) -> Resul
             subtask_state_name(SubtaskState::ChangesRequested),
             subtask_state_name(SubtaskState::Blocked),
             subtask_state_name(SubtaskState::Abandoned),
+            routing_key,
+            meta_task_id,
         ],
-        |row| row.get::<_, String>(0),
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
     )?;
-    let followup_subtask_ids = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+    let candidates = rows.collect::<std::result::Result<Vec<_>, _>>()?;
     drop(stmt);
 
-    for followup_subtask_id in &followup_subtask_ids {
-        tx.execute(
+    let mut revived_followup_subtask_ids = Vec::with_capacity(candidates.len());
+    let mut refreshed_meta_task_ids = Vec::new();
+    for (followup_subtask_id, followup_meta_task_id) in candidates {
+        let updated = tx.execute(
             r#"
             UPDATE subtasks
             SET state = ?2, updated_at = ?3
@@ -1167,6 +1231,108 @@ fn revive_abandoned_review_followups_tx(tx: &Transaction<'_>, now: i64) -> Resul
                 subtask_state_name(SubtaskState::Abandoned),
             ],
         )?;
+        if updated != 1 {
+            continue;
+        }
+        if !refreshed_meta_task_ids.contains(&followup_meta_task_id) {
+            refresh_meta_task_state(tx, &followup_meta_task_id, now)?;
+            refreshed_meta_task_ids.push(followup_meta_task_id);
+        }
+        revived_followup_subtask_ids.push(followup_subtask_id);
     }
-    Ok(followup_subtask_ids)
+    Ok(revived_followup_subtask_ids)
+}
+
+/// Supersedes every open review round of `work_subtask_id` that targets an
+/// artifact other than `current_digest`.
+///
+/// A superseded round can never be decided, so each of its review subtasks is
+/// detached from whatever claim, reservations, and session pointer it holds and
+/// moved to `abandoned`; the review row itself moves to `superseded`. The work
+/// subtask's meta task state is refreshed once at the end.
+fn supersede_open_reviews_tx(
+    tx: &Transaction<'_>,
+    work_subtask_id: &str,
+    work_meta_task_id: &crate::model::MetaTaskId,
+    current_digest: &str,
+    now: i64,
+) -> Result<()> {
+    let mut statement = tx.prepare(
+        r#"
+        SELECT review_subtask_id
+        FROM reviews
+        WHERE subtask_id = ?1
+          AND artifact_digest != ?2
+          AND state IN (?3, ?4)
+        ORDER BY created_at ASC, review_id ASC
+        "#,
+    )?;
+    let review_subtask_ids = statement
+        .query_map(
+            params![
+                work_subtask_id,
+                current_digest,
+                review_state_name(ReviewState::Requested),
+                review_state_name(ReviewState::InProgress),
+            ],
+            |row| row.get::<_, String>(0),
+        )?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    drop(statement);
+    if review_subtask_ids.is_empty() {
+        return Ok(());
+    }
+
+    for review_subtask_id in review_subtask_ids {
+        let review_subtask = load_subtask_tx(tx, &review_subtask_id)?;
+        ensure_transition(
+            review_subtask.state(),
+            SubtaskState::Abandoned,
+            ObjectType::Subtask,
+            matches!(
+                review_subtask.state(),
+                SubtaskState::Available | SubtaskState::Claimed | SubtaskState::InProgress
+            ),
+        )?;
+        detach_subtask_claim_and_reservations_tx(
+            tx,
+            &review_subtask_id,
+            ClaimState::Released,
+            now,
+        )?;
+        let superseded = tx.execute(
+            "UPDATE reviews SET state = ?2, updated_at = ?3 WHERE review_subtask_id = ?1 AND state IN (?4, ?5)",
+            params![
+                review_subtask_id,
+                review_state_name(ReviewState::Superseded),
+                now,
+                review_state_name(ReviewState::Requested),
+                review_state_name(ReviewState::InProgress),
+            ],
+        )?;
+        if superseded != 1 {
+            return Err(CoveyError::IllegalTransition {
+                from: ReviewState::Requested.into(),
+                to: ReviewState::Superseded.into(),
+                object: ObjectType::Review,
+            });
+        }
+        let abandoned = tx.execute(
+            "UPDATE subtasks SET state = ?2, current_claim_id = NULL, updated_at = ?3 WHERE subtask_id = ?1 AND state = ?4",
+            params![
+                review_subtask_id,
+                subtask_state_name(SubtaskState::Abandoned),
+                now,
+                subtask_state_name(review_subtask.state()),
+            ],
+        )?;
+        if abandoned != 1 {
+            return Err(CoveyError::IllegalTransition {
+                from: review_subtask.state().into(),
+                to: SubtaskState::Abandoned.into(),
+                object: ObjectType::Subtask,
+            });
+        }
+    }
+    refresh_meta_task_state(tx, work_meta_task_id.as_str(), now)
 }

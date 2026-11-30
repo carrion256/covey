@@ -1,7 +1,3 @@
-#![allow(unexpected_cfgs)]
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
-#![cfg_attr(coverage_nightly, coverage(off))]
-
 use std::{
     ffi::OsString,
     io::{self, IsTerminal, Read, Write},
@@ -27,9 +23,9 @@ mod render_support;
 use cli::{Cli, Commands, DigestBlake3Args, DigestCommand, ProofApplyCommand, ProofCommand};
 use dispatch_support::{Actor, dispatch};
 use render_support::{
-    OutputError, OutputMode, Rendered, ReportableError, exit_code_for_clap_kind, help_payload,
-    print_line, render_error, render_success, resolve_output_mode, short_help_payload,
-    version_line, version_payload,
+    DigestPayload, OutputError, OutputMode, Rendered, ReportableError, exit_code_for_clap_kind,
+    help_payload, print_line, render_error, render_success, resolve_output_mode,
+    short_help_payload, version_line, version_payload, version_requested,
 };
 
 const DEFAULT_DB_PATH: &str = "./covey.db";
@@ -79,11 +75,10 @@ fn main() -> ExitCode {
 }
 
 fn run(raw_args: Vec<OsString>) -> Result<ExitCode, OutputError> {
-    let explicit_json = raw_args.iter().any(|arg| arg == "--json");
     let mode = resolve_output_mode(&raw_args);
     install_logging(mode)?;
-    if raw_args.iter().any(|arg| arg == "--version" || arg == "-V") {
-        if mode == OutputMode::Human && !explicit_json {
+    if version_requested(&raw_args) {
+        if mode == OutputMode::Human {
             print_line(&version_line(), &mut io::stdout());
         } else {
             render_success(mode, &Rendered::summary(version_payload(), version_line()));
@@ -100,44 +95,7 @@ fn run(raw_args: Vec<OsString>) -> Result<ExitCode, OutputError> {
 
     let cli = match Cli::try_parse_from(&raw_args) {
         Ok(cli) => cli,
-        Err(err) => {
-            if matches!(
-                err.kind(),
-                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
-            ) && mode == OutputMode::Human
-                && !explicit_json
-            {
-                let _ = err.print();
-                return Ok(ExitCode::SUCCESS);
-            }
-            if matches!(
-                err.kind(),
-                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
-            ) {
-                let rendered = match err.kind() {
-                    clap::error::ErrorKind::DisplayVersion => {
-                        Rendered::summary(version_payload(), version_line())
-                    }
-                    _ => Rendered::summary(
-                        help_payload(err.to_string().trim(), &raw_args),
-                        SHORT_HELP.into(),
-                    ),
-                };
-                render_success(mode, &rendered);
-                return Ok(ExitCode::SUCCESS);
-            }
-            if mode == OutputMode::Human {
-                let _ = err.print();
-                return Ok(ExitCode::from(exit_code_for_clap_kind(err.kind())));
-            }
-            return Err(OutputError::new(
-                mode,
-                ReportableError::invalid_args(
-                    err.to_string().trim().to_owned(),
-                    vec!["Run `covey --help` for usage.".into()],
-                ),
-            ));
-        }
+        Err(err) => return refuse_clap_error(err, mode, &raw_args),
     };
     if cli.as_role.is_some() && cli.as_principal.is_none() {
         return Err(OutputError::new(
@@ -200,6 +158,40 @@ enum StoreOpenPlan {
     OpenOrCreate,
     ReadOnly,
     RefuseMissing,
+}
+
+/// The exit a parser failure names: success for a help request, the usage exit
+/// code otherwise, rendered in the mode the caller asked for.
+fn refuse_clap_error(
+    err: clap::Error,
+    mode: OutputMode,
+    raw_args: &[OsString],
+) -> Result<ExitCode, OutputError> {
+    if err.kind() == clap::error::ErrorKind::DisplayHelp {
+        if mode == OutputMode::Human {
+            let _ = err.print();
+            return Ok(ExitCode::SUCCESS);
+        }
+        render_success(
+            mode,
+            &Rendered::summary(
+                help_payload(err.to_string().trim(), raw_args),
+                SHORT_HELP.into(),
+            ),
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    if mode == OutputMode::Human {
+        let _ = err.print();
+        return Ok(ExitCode::from(exit_code_for_clap_kind(err.kind())));
+    }
+    Err(OutputError::new(
+        mode,
+        ReportableError::invalid_args(
+            err.to_string().trim().to_owned(),
+            vec!["Run `covey --help` for usage.".into()],
+        ),
+    ))
 }
 
 /// Decides how the store is opened: `--read-only` opens an existing store
@@ -295,10 +287,7 @@ fn run_digest_command(command: DigestCommand, mode: OutputMode) -> Result<ExitCo
             let digest = format!("blake3:{}", blake3::hash(&bytes).to_hex());
             render_success(
                 mode,
-                &Rendered::summary(
-                    serde_json::json!({ "algorithm": "blake3", "digest": digest }),
-                    digest,
-                ),
+                &Rendered::summary(DigestPayload::blake3(digest.clone()), digest),
             );
             Ok(ExitCode::SUCCESS)
         }

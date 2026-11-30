@@ -4,7 +4,10 @@ use crate::model::{
     PathPolicyArtifact, PlanningClass,
 };
 use crate::report::{ImportStatus, MissionReport, PacketKind, ReportStatus};
-use crate::source::{canonical_json_digest, generated_mission_dir, normalize_relative_path};
+use crate::source::{
+    canonical_json_digest, generated_mission_dir, invalid_change_id_error, is_valid_change_id,
+    normalize_relative_path,
+};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -21,6 +24,9 @@ pub fn load_compiled_mission(
     change_id: &str,
     _change_path: &Path,
 ) -> Result<CompiledMission> {
+    if !is_valid_change_id(change_id) {
+        return Err(invalid_change_id_error(change_id));
+    }
     let mission_dir = generated_mission_dir(root, change_id);
     if !mission_dir.is_dir() {
         return Err(invalid_compiled_artifact(

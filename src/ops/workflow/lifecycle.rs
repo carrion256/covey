@@ -1,8 +1,6 @@
-#![cfg_attr(coverage_nightly, coverage(off))]
-
 use std::time::Instant;
 
-use rusqlite::{Transaction, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 use serde::Serialize;
 
 use crate::{
@@ -22,7 +20,7 @@ use crate::{
         refresh_meta_task_state, subtask_dependencies_satisfied,
     },
     validators::{
-        MAX_OBJECT_ID_LEN, clear_session_active_subtask, close_claim_and_detach, ensure_length,
+        MAX_OBJECT_ID_LEN, detach_subtask_claim_and_reservations_tx, ensure_length,
         ensure_meta_task_is_schedulable, ensure_positive_lease_duration, ensure_subtask_transition,
         ensure_transition, held_claim_owner, issue_fence_seq, require_active_session,
         require_current_claim, require_role, require_session_can_claim_kind, subtask_exists,
@@ -30,6 +28,13 @@ use crate::{
 };
 
 use super::artifact_review::ensure_changes_requested_followup_blocks_tx;
+
+/// The furthest a claim lease may be pushed by renewal.
+///
+/// Renewals stack extensions on the current deadline, so without a horizon a
+/// holder could keep one claim indefinitely and the claim would never come
+/// back to its lane.
+pub(crate) const MAX_CLAIM_RENEWAL_HORIZON_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
 impl Covey {
     /// Claims the next available subtask on the opened workflow's route, and
@@ -153,7 +158,13 @@ impl Covey {
                         }
                     };
                     if session.role == SessionRole::Executor {
-                        ensure_changes_requested_followup_blocks_tx(tx, session_token, now)?;
+                        ensure_changes_requested_followup_blocks_tx(
+                            tx,
+                            session_token,
+                            meta_task_id.map(crate::model::MetaTaskId::as_str),
+                            Some(routing_key.as_str()),
+                            now,
+                        )?;
                     }
 
                     let Some(subtask_id) = ordered_claim_candidate(
@@ -280,6 +291,10 @@ impl Covey {
     }
 
     /// Abandons a subtask and releases the current claim.
+    ///
+    /// A review subtask that is `in_progress` is refused: its parent work
+    /// subtask is `review_pending` and would be left waiting on a review round
+    /// nobody can finish.
     pub fn abandon_subtask(&self, req: AbandonSubtaskReq) -> Result<()> {
         let started_at = Instant::now();
         let result = self.with_write_tx(|tx, now| {
@@ -301,19 +316,27 @@ impl Covey {
                     let session = require_active_session(tx, req.session_token.as_str())?;
                     let subtask = load_subtask_tx(tx, &claim.subtask_id)?;
                     require_session_can_claim_kind(&session, subtask.kind())?;
+                    let abandoning_in_progress_review = subtask.kind() == SubtaskKind::Review
+                        && subtask.state() == SubtaskState::InProgress;
                     ensure_transition(
                         subtask.state(),
                         SubtaskState::Abandoned,
                         ObjectType::Subtask,
-                        !matches!(
-                            subtask.state(),
-                            SubtaskState::Applied
-                                | SubtaskState::Completed
-                                | SubtaskState::Failed
-                                | SubtaskState::Abandoned
-                        ),
+                        !abandoning_in_progress_review
+                            && !matches!(
+                                subtask.state(),
+                                SubtaskState::Applied
+                                    | SubtaskState::Completed
+                                    | SubtaskState::Failed
+                                    | SubtaskState::Abandoned
+                            ),
                     )?;
-                    close_claim_and_detach(tx, &claim, ClaimState::Released, now)?;
+                    detach_subtask_claim_and_reservations_tx(
+                        tx,
+                        claim.subtask_id.as_str(),
+                        ClaimState::Released,
+                        now,
+                    )?;
                     let updated = tx.execute(
                         "UPDATE subtasks SET state = ?2, current_claim_id = NULL, updated_at = ?3 WHERE subtask_id = ?1 AND current_claim_id = ?4",
                         params![
@@ -330,7 +353,6 @@ impl Covey {
                             object: ObjectType::Subtask,
                         });
                     }
-                    clear_session_active_subtask(tx, req.session_token.as_str(), now)?;
                     refresh_meta_task_state(tx, &subtask.meta_task_id, now)?;
                     append_session_event(
                         tx,
@@ -379,6 +401,19 @@ impl Covey {
                     )?;
                     ensure_length("subtask_id", req.subtask_id.as_str(), MAX_OBJECT_ID_LEN)?;
                     let subtask = load_subtask_tx(tx, req.subtask_id.as_str())?;
+                    if subtask.kind() == SubtaskKind::Review {
+                        let review_state = load_review_state_tx(tx, subtask.subtask_id.as_str())?;
+                        if matches!(
+                            review_state,
+                            ReviewState::Requested | ReviewState::InProgress
+                        ) {
+                            return Err(CoveyError::IllegalTransition {
+                                from: review_state.into(),
+                                to: ReviewState::Decided.into(),
+                                object: ObjectType::Review,
+                            });
+                        }
+                    }
                     ensure_transition(
                         subtask.state(),
                         SubtaskState::Abandoned,
@@ -447,15 +482,11 @@ impl Covey {
                     let session = require_active_session(tx, req.session_token.as_str())?;
                     let subtask = load_subtask_tx(tx, &claim.subtask_id)?;
                     require_session_can_claim_kind(&session, subtask.kind())?;
-                    close_claim_and_detach(tx, &claim, ClaimState::Released, now)?;
-                    tx.execute(
-                        "UPDATE reservations SET state = ?2, updated_at = ?3 WHERE owner_subtask_id = ?1 AND state = ?4",
-                        params![
-                            claim.subtask_id.as_str(),
-                            reservation_state_name(ReservationState::Released),
-                            now,
-                            reservation_state_name(ReservationState::Active),
-                        ],
+                    detach_subtask_claim_and_reservations_tx(
+                        tx,
+                        claim.subtask_id.as_str(),
+                        ClaimState::Released,
+                        now,
                     )?;
                     let next_state = match subtask.state() {
                         SubtaskState::Claimed | SubtaskState::InProgress => SubtaskState::Available,
@@ -477,7 +508,6 @@ impl Covey {
                             object: ObjectType::Subtask,
                         });
                     }
-                    clear_session_active_subtask(tx, req.session_token.as_str(), now)?;
                     append_session_event(
                         tx,
                         EventType::ClaimReleased,
@@ -522,7 +552,40 @@ impl Covey {
                         &req.claim_id,
                         req.fence_seq,
                     )?;
-                    let renewed_deadline = claim.lease_deadline.get().max(lease_now) + req.extend_by_ms.get();
+                    let renewed_deadline = claim
+                        .lease_deadline
+                        .get()
+                        .max(lease_now)
+                        .checked_add(req.extend_by_ms.get())
+                        .ok_or_else(|| CoveyError::InvalidLeaseDuration {
+                            field: "extend_by_ms".to_owned(),
+                            provided: req.extend_by_ms.get(),
+                        })?;
+                    let horizon_deadline = lease_now
+                        .checked_add(MAX_CLAIM_RENEWAL_HORIZON_MS)
+                        .ok_or_else(|| CoveyError::InvalidLeaseDuration {
+                            field: "claim_renewal_horizon_ms".to_owned(),
+                            provided: MAX_CLAIM_RENEWAL_HORIZON_MS,
+                        })?;
+                    if renewed_deadline > horizon_deadline {
+                        return Err(CoveyError::InvalidLeaseDuration {
+                            field: "claim_renewal_horizon_ms".to_owned(),
+                            provided: req.extend_by_ms.get(),
+                        });
+                    }
+                    let renewed_subtask = load_subtask_tx(tx, claim.subtask_id.as_str())?;
+                    if renewed_subtask.kind() == SubtaskKind::Cleanup
+                        && let Some((reservation_id, reservation_deadline)) =
+                            earliest_active_reservation_deadline(tx, claim.subtask_id.as_str())?
+                        && renewed_deadline > reservation_deadline
+                    {
+                        return Err(CoveyError::InvalidLeaseDuration {
+                            field: format!(
+                                "extend_by_ms; a cleanup claim's lease ends with its reservation {reservation_id}"
+                            ),
+                            provided: req.extend_by_ms.get(),
+                        });
+                    }
                     let updated = tx.execute(
                         "UPDATE claims SET lease_deadline = ?2, lease_duration_ms = ?7, updated_at = ?3 WHERE claim_id = ?1 AND state = ?4 AND owner_session_token = ?5 AND fence_seq = ?6",
                         params![
@@ -599,30 +662,25 @@ fn start_subtask_tx(tx: &Transaction<'_>, req: &StartSubtaskReq, now: i64) -> Re
         });
     }
     if subtask.kind() == SubtaskKind::Review {
-        let review_state_raw = tx.query_row(
-            "SELECT state FROM reviews WHERE review_subtask_id = ?1",
-            params![subtask.subtask_id],
-            |row| row.get::<_, String>(0),
-        )?;
-        let review_state = match review_state_raw.as_str() {
-            "requested" => ReviewState::Requested,
-            "in_progress" => ReviewState::InProgress,
-            "decided" => ReviewState::Decided,
-            "superseded" => ReviewState::Superseded,
-            _ => return Err(CoveyError::DatabaseError(rusqlite::Error::InvalidQuery)),
-        };
+        let review_state = load_review_state_tx(tx, subtask.subtask_id.as_str())?;
         if review_state != ReviewState::InProgress {
             crate::validators::ensure_review_transition(review_state, ReviewState::InProgress)?;
-            tx.execute(
-                "UPDATE reviews SET state = ?2, reviewer_session = ?3, updated_at = ?4 WHERE review_subtask_id = ?1 AND state = ?5",
-                params![
-                    subtask.subtask_id,
-                    review_state_name(ReviewState::InProgress),
-                    req.session_token.as_str(),
-                    now,
-                    review_state_name(review_state)
-                ],
-            )?;
+        }
+        let review_updated = tx.execute(
+            "UPDATE reviews SET state = ?2, reviewer_session = ?3, updated_at = ?4 WHERE review_subtask_id = ?1",
+            params![
+                subtask.subtask_id,
+                review_state_name(ReviewState::InProgress),
+                req.session_token.as_str(),
+                now,
+            ],
+        )?;
+        if review_updated != 1 {
+            return Err(CoveyError::IllegalTransition {
+                from: review_state.into(),
+                to: ReviewState::InProgress.into(),
+                object: ObjectType::Review,
+            });
         }
     }
     append_session_event(
@@ -689,7 +747,13 @@ fn claim_selected_subtask_tx(
 
     let fence_seq = issue_fence_seq(tx, subtask_id)?;
     let claim_id = crate::model::make_id("claim");
-    let lease_deadline = crate::model::LeaseDeadlineMs::parse(lease_now + lease_duration_ms.get())?;
+    let lease_deadline_ms = lease_now
+        .checked_add(lease_duration_ms.get())
+        .ok_or_else(|| CoveyError::InvalidLeaseDuration {
+            field: "lease_duration_ms".to_owned(),
+            provided: lease_duration_ms.get(),
+        })?;
+    let lease_deadline = crate::model::LeaseDeadlineMs::parse(lease_deadline_ms)?;
     tx.execute(
         r#"
         INSERT INTO claims (
@@ -765,4 +829,44 @@ fn claim_selected_subtask_tx(
         now,
     )?;
     Ok(result)
+}
+
+/// Loads the review row of a review subtask as a typed state.
+fn load_review_state_tx(tx: &Transaction<'_>, review_subtask_id: &str) -> Result<ReviewState> {
+    let raw = tx.query_row(
+        "SELECT state FROM reviews WHERE review_subtask_id = ?1",
+        params![review_subtask_id],
+        |row| row.get::<_, String>(0),
+    )?;
+    match raw.as_str() {
+        "requested" => Ok(ReviewState::Requested),
+        "in_progress" => Ok(ReviewState::InProgress),
+        "decided" => Ok(ReviewState::Decided),
+        "superseded" => Ok(ReviewState::Superseded),
+        _ => Err(CoveyError::DatabaseError(rusqlite::Error::InvalidQuery)),
+    }
+}
+
+/// The earliest lease deadline among a subtask's active path reservations,
+/// named by reservation, or `None` when the subtask owns none.
+fn earliest_active_reservation_deadline(
+    tx: &Transaction<'_>,
+    owner_subtask_id: &str,
+) -> Result<Option<(String, i64)>> {
+    tx.query_row(
+        r#"
+        SELECT reservation_id, lease_deadline
+        FROM reservations
+        WHERE owner_subtask_id = ?1 AND state = ?2
+        ORDER BY lease_deadline ASC, reservation_id ASC
+        LIMIT 1
+        "#,
+        params![
+            owner_subtask_id,
+            reservation_state_name(ReservationState::Active)
+        ],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+    .map_err(Into::into)
 }

@@ -11,10 +11,11 @@ use crate::{
     error::{CoveyError, Result},
     model::{
         CompletionPolicy, CreateWorkSubtaskReq, ImportBdV1ItemResult, ImportBdV1Req,
-        ImportBdV1Result, ImportBdV1SkipReason, SessionToken, SourceIssueId,
+        ImportBdV1Result, ImportBdV1SkipReason, SessionToken, SourceIssueId, SubtaskPriority,
         bd_import_v1_subtask_id,
     },
     ops::meta_task::submit_meta_task_tx,
+    ops::prose_intake::derived_idempotency_key,
     ops::workflow::create_work_subtask_tx,
     queries::load_subtask_tx,
     validators::{
@@ -267,6 +268,22 @@ fn import_bd_v1_source_rows_tx(
             SourceIssueEligibility::Importable => {
                 let existed_before =
                     existing_subtask_matches_destination(tx, &issue.id, destination_meta_task_id)?;
+                let idempotency_key = match derived_idempotency_key(
+                    req.idempotency_key.as_str(),
+                    &format!(":{}", issue.id),
+                ) {
+                    Ok(idempotency_key) => idempotency_key,
+                    Err(err) => {
+                        items.push(ImportBdV1ItemResult::skipped(
+                            issue.id.clone(),
+                            None,
+                            ImportBdV1SkipReason::InvalidRow {
+                                detail: format!("derived idempotency key refused: {err}"),
+                            },
+                        ));
+                        continue;
+                    }
+                };
                 let subtask_id = import_bd_v1_work_subtask_tx(
                     tx,
                     &ImportBdV1WorkSubtaskReq {
@@ -276,7 +293,7 @@ fn import_bd_v1_source_rows_tx(
                         source_issue_id: issue.id.clone(),
                         title: issue.title.clone(),
                         priority: issue.priority,
-                        idempotency_key: format!("{}:{}", req.idempotency_key, issue.id),
+                        idempotency_key,
                     },
                     now,
                 )?;
@@ -376,6 +393,18 @@ fn assess_source_issue(
     if issue.title.len() > MAX_TITLE_LEN {
         return SourceIssueEligibility::Skip(ImportBdV1SkipReason::InvalidRow {
             detail: format!("title exceeds max length {MAX_TITLE_LEN}"),
+        });
+    }
+
+    if let Err(err) = SourceIssueId::parse(issue.id.clone()) {
+        return SourceIssueEligibility::Skip(ImportBdV1SkipReason::InvalidRow {
+            detail: err.to_string(),
+        });
+    }
+
+    if let Err(err) = SubtaskPriority::parse(issue.priority) {
+        return SourceIssueEligibility::Skip(ImportBdV1SkipReason::InvalidRow {
+            detail: err.to_string(),
         });
     }
 

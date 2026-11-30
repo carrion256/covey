@@ -1,5 +1,3 @@
-#![cfg_attr(coverage_nightly, coverage(off))]
-
 use std::time::Instant;
 
 use rusqlite::{OptionalExtension, Transaction, params};
@@ -15,7 +13,7 @@ use crate::{
         vcs_pr_publication_status_name,
     },
     queries::{collect_rows, deserialize_row, load_artifact_tx, load_claim_tx, load_review_tx},
-    store::append_session_event,
+    store::{DEPENDENCY_SATISFIED_SQL, append_session_event},
     validators::{MAX_DIGEST_LEN, MAX_OBJECT_ID_LEN, ensure_length, require_role},
 };
 
@@ -298,18 +296,46 @@ fn validate_packet_stack_entry_tx(
     }
 
     let review = load_review_tx(tx, &req.review_id)?;
-    if review.subtask_id() != req.subtask_id.as_str()
-        || review.artifact_digest() != req.artifact_digest.as_str()
-        || review.state() != ReviewState::Decided
-        || review.verdict() != Some(ReviewVerdict::Approve)
-        || review.findings_digest() != Some(req.findings_digest.as_str())
-    {
+    let cites_exact_evidence = review.subtask_id() == req.subtask_id.as_str()
+        && review.artifact_digest() == req.artifact_digest.as_str()
+        && review.state() == ReviewState::Decided
+        && review.findings_digest() == Some(req.findings_digest.as_str());
+    // A subtask repaired through a follow-up settles once that chain landed the
+    // findings, under the law a dependency edge settles by
+    // (`store::DEPENDENCY_SATISFIED_SQL`). The entry still cites the decided
+    // review of this exact artifact and findings digest; the chain decides only
+    // whether a review that demanded changes was answered.
+    let verdict_settles = match review.verdict() {
+        Some(ReviewVerdict::Approve) => true,
+        Some(ReviewVerdict::ChangesRequested | ReviewVerdict::Blocked) => {
+            subtask_settled_by_repair_chain_tx(tx, req.subtask_id.as_str())?
+        }
+        None => false,
+    };
+    if !cites_exact_evidence || !verdict_settles {
         return Err(invalid_projection(
-            "packet stack entry review evidence must approve the exact artifact and findings digest",
+            "packet stack entry review evidence must approve the exact artifact and findings \
+             digest, or its repair follow-up chain must have reached its own completion state",
         ));
     }
 
     Ok(())
+}
+
+/// Whether a subtask settled: it reached the state its own completion policy
+/// requires, or one of its repair follow-ups, directly or through a follow-up
+/// chain, did.
+///
+/// The predicate is `store::DEPENDENCY_SATISFIED_SQL` verbatim, bound to the
+/// subtask row under the `dep` alias the fragment is written for, so a packet
+/// stack entry and a dependency edge cannot disagree about a repaired subtask.
+fn subtask_settled_by_repair_chain_tx(tx: &Transaction<'_>, subtask_id: &str) -> Result<bool> {
+    let sql = format!(
+        "SELECT EXISTS (SELECT 1 FROM subtasks dep WHERE dep.subtask_id = ?1 AND ({}))",
+        DEPENDENCY_SATISFIED_SQL
+    );
+    let settled = tx.query_row(&sql, params![subtask_id], |row| row.get::<_, i64>(0))?;
+    Ok(settled != 0)
 }
 
 fn validate_pr_publication_tx(tx: &Transaction<'_>, req: &RecordVcsPrPublicationReq) -> Result<()> {

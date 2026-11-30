@@ -1,5 +1,3 @@
-#![cfg_attr(coverage_nightly, coverage(off))]
-
 use std::time::Instant;
 
 use rusqlite::{OptionalExtension, Transaction, params};
@@ -27,6 +25,9 @@ use crate::{
         review_state_name, review_verdict_name, scope_class_name, settlement_reconcile_reason_name,
         subtask_kind_name, subtask_state_name,
     },
+    overlap::{
+        find_overlapping_reservations_tx, normalize_scope_key, record_reservation_overlap_conflicts,
+    },
     queries::{
         collect_rows, deserialize_row, load_artifact_tx, load_queue_item_tx, load_session_tx,
         load_subtask_tx,
@@ -37,11 +38,11 @@ use crate::{
         refresh_meta_task_state, requeue_stale_ready_queue_claims,
     },
     validators::{
-        MAX_DIGEST_LEN, MAX_OBJECT_ID_LEN, ensure_length, ensure_meta_task_exists,
-        ensure_meta_task_is_schedulable, ensure_positive_lease_duration,
-        ensure_ready_queue_transition, ensure_subtask_transition, issue_fence_seq,
-        require_active_session, require_current_claim, require_live_lease, require_role,
-        require_runtime_attestation, require_session_can_enqueue,
+        MAX_DIGEST_LEN, MAX_OBJECT_ID_LEN, MAX_PATH_LEN, detach_subtask_claim_and_reservations_tx,
+        ensure_length, ensure_meta_task_exists, ensure_meta_task_is_schedulable,
+        ensure_positive_lease_duration, ensure_ready_queue_transition, ensure_subtask_transition,
+        ensure_transition, issue_fence_seq, require_active_session, require_current_claim,
+        require_live_lease, require_role, require_runtime_attestation, require_session_can_enqueue,
     },
 };
 
@@ -232,7 +233,7 @@ impl Covey {
                 let rows = stmt.query_map(
                     params![
                         ready_queue_state_name(ReadyQueueState::Queued),
-                        limit as i64
+                        crate::store::limit_as_i64("limit", limit)?
                     ],
                     deserialize_row::<ReadyQueueItem>,
                 )?;
@@ -436,17 +437,19 @@ impl Covey {
 
                     let item = load_queue_item_tx(tx, &req.queue_id)?;
                     let queue_id = QueueId::parse(item.queue_id())?;
-                    if item.state() != ReadyQueueState::InFlight
-                        || item.artifact_digest() != req.artifact_digest
-                        || item.claim_fence_seq() != Some(req.claim_fence_seq.get())
-                    {
+                    if item.artifact_digest() != req.artifact_digest {
                         return Err(CoveyError::ApplyGateEvidenceMissing {
                             queue_id,
-                            reason:
-                                "apply verification must target the current in-flight queue fence"
-                                    .to_owned(),
+                            reason: "apply verification must target the queued artifact".to_owned(),
                         });
                     }
+                    require_live_in_flight_queue_claim(
+                        tx,
+                        &item,
+                        &session.session_token,
+                        req.claim_fence_seq,
+                        now,
+                    )?;
                     let live_evidence = require_live_apply_gate_evidence(tx, &item, &session)?;
                     if live_evidence.review_id != req.review_id
                         || live_evidence.findings_digest != req.findings_digest
@@ -656,7 +659,7 @@ impl Covey {
                 params![
                     apply_worktree_state_name(ApplyWorktreeState::CleanupAllowed),
                     older_than_created_at_ms.max(0),
-                    limit as i64,
+                    crate::store::limit_as_i64("limit", limit)?,
                 ],
                 deserialize_row::<ApplyWorktree>,
             )?;
@@ -686,17 +689,19 @@ impl Covey {
 
                     let item = load_queue_item_tx(tx, req.queue_id.as_str())?;
                     let queue_id = QueueId::parse(item.queue_id())?;
-                    if item.state() != ReadyQueueState::InFlight
-                        || item.artifact_digest() != req.artifact_digest.as_str()
-                        || item.claim_fence_seq() != Some(req.claim_fence_seq.get())
-                    {
+                    if item.artifact_digest() != req.artifact_digest.as_str() {
                         return Err(CoveyError::ApplyGateEvidenceMissing {
                             queue_id,
-                            reason:
-                                "apply-gate blocker must target the current in-flight queue fence"
-                                    .to_owned(),
+                            reason: "apply-gate blocker must target the queued artifact".to_owned(),
                         });
                     }
+                    require_live_in_flight_queue_claim(
+                        tx,
+                        &item,
+                        &session.session_token,
+                        req.claim_fence_seq,
+                        now,
+                    )?;
                     let live_evidence = require_live_apply_gate_evidence(tx, &item, &session)?;
 
                     tx.execute(
@@ -855,47 +860,13 @@ impl Covey {
                     ensure_length("queue_id", &req.queue_id, MAX_OBJECT_ID_LEN)?;
                     let item = load_queue_item_tx(tx, req.queue_id.as_str())?;
                     ensure_ready_queue_transition(item.state(), ReadyQueueState::Applied)?;
-                    let queue_owner = item
-                        .claimed_by_session_token()
-                        .map(crate::model::SessionToken::parse)
-                        .transpose()?
-                        .ok_or(CoveyError::IllegalTransition {
-                            from: item.state().into(),
-                            to: ReadyQueueState::Applied.into(),
-                            object: ObjectType::ReadyQueue,
-                        })?;
-                    let session_token = session.session_token;
-                    if queue_owner != session_token {
-                        return Err(CoveyError::NotQueueClaimOwner {
-                            session_token,
-                            queue_owner,
-                        });
-                    }
-                    let expected_fence = item.claim_fence_seq().ok_or(
-                        CoveyError::IllegalTransition {
-                            from: item.state().into(),
-                            to: ReadyQueueState::Applied.into(),
-                            object: ObjectType::ReadyQueue,
-                        },
+                    require_live_in_flight_queue_claim(
+                        tx,
+                        &item,
+                        &session.session_token,
+                        req.claim_fence_seq,
+                        lease_now,
                     )?;
-                    if expected_fence != req.claim_fence_seq.get() {
-                        return Err(CoveyError::StaleFenceToken {
-                            expected: expected_fence,
-                            provided: req.claim_fence_seq.get(),
-                        });
-                    }
-                    let claim_deadline = item.claim_lease_deadline().ok_or(
-                        CoveyError::IllegalTransition {
-                            from: item.state().into(),
-                            to: ReadyQueueState::Applied.into(),
-                            object: ObjectType::ReadyQueue,
-                        },
-                    )?;
-                    if claim_deadline <= lease_now {
-                        return Err(CoveyError::LeaseExpired {
-                            object_id: req.queue_id.to_string(),
-                        });
-                    }
                     let subtask = load_subtask_tx(tx, item.subtask_id())?;
                     require_canonical_apply_policy(&subtask, "mark_applied")?;
                     ensure_subtask_transition(
@@ -921,6 +892,7 @@ impl Covey {
                         &item,
                         &live_evidence,
                         claim_fence_seq,
+                        &apply_gate_session.session_token,
                     )?;
                     let queue_updated = tx.execute(
                         "UPDATE ready_queue SET state = ?2, claimed_by_session_token = NULL, claim_lease_deadline = NULL, updated_at = ?3 WHERE queue_id = ?1 AND state = ?4 AND claimed_by_session_token = ?5 AND claim_fence_seq = ?6",
@@ -940,8 +912,14 @@ impl Covey {
                             object: ObjectType::ReadyQueue,
                         });
                     }
+                    detach_subtask_claim_and_reservations_tx(
+                        tx,
+                        item.subtask_id(),
+                        ClaimState::Released,
+                        now,
+                    )?;
                     let subtask_updated = tx.execute(
-                        "UPDATE subtasks SET state = ?2, updated_at = ?3 WHERE subtask_id = ?1 AND state = ?4 AND artifact_digest = ?5",
+                        "UPDATE subtasks SET state = ?2, current_claim_id = NULL, updated_at = ?3 WHERE subtask_id = ?1 AND state = ?4 AND artifact_digest = ?5",
                         params![
                             item.subtask_id(),
                             subtask_state_name(SubtaskState::Applied),
@@ -1208,7 +1186,7 @@ impl Covey {
                 let rows = stmt.query_map(
                     params![
                         openspec_archive_status_state_name(OpenSpecArchiveStatusState::Blocked),
-                        limit as i64
+                        crate::store::limit_as_i64("limit", limit)?
                     ],
                     deserialize_row::<OpenSpecArchiveStatus>,
                 )?;
@@ -1287,6 +1265,7 @@ impl Covey {
                         &req.openspec_change_id,
                         eligibility.open_archive_blockers.clone(),
                         lease_now,
+                        &req.session_token,
                     )? {
                         return Ok(existing);
                     }
@@ -1342,27 +1321,23 @@ impl Covey {
                         ],
                     )?;
                     let fence_seq = issue_fence_seq(tx, &cleanup_subtask_id)?;
-                    let claim_id = reusable_cleanup_claim_id_tx(
-                        tx,
-                        &req.openspec_change_id,
-                        &cleanup_subtask_id,
-                    )?
-                    .unwrap_or_else(|| crate::model::make_id("claim"));
-                    let lease_deadline =
-                        LeaseDeadlineMs::parse(lease_now + CLEANUP_LEASE_MS)?;
+                    // A claim row is history: a new cleanup round mints a new id
+                    // instead of rewriting an earlier row's owner, fence, or lease.
+                    let claim_id = crate::model::make_id("claim");
+                    let lease_deadline = LeaseDeadlineMs::parse(
+                        lease_now
+                            .checked_add(CLEANUP_LEASE_MS)
+                            .ok_or_else(|| CoveyError::InvalidLeaseDuration {
+                                field: "openspec_archive_cleanup_lease".to_owned(),
+                                provided: CLEANUP_LEASE_MS,
+                            })?,
+                    )?;
                     tx.execute(
                         r#"
                         INSERT INTO claims (
                             claim_id, subtask_id, owner_session_token, fence_seq,
                             lease_deadline, lease_duration_ms, state, created_at, updated_at
                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?8, ?6, ?7, ?7)
-                        ON CONFLICT(claim_id) DO UPDATE SET
-                            owner_session_token = excluded.owner_session_token,
-                            fence_seq = excluded.fence_seq,
-                            lease_deadline = excluded.lease_deadline,
-                            lease_duration_ms = excluded.lease_duration_ms,
-                            state = excluded.state,
-                            updated_at = excluded.updated_at
                         "#,
                         params![
                             claim_id,
@@ -1375,7 +1350,7 @@ impl Covey {
                             CLEANUP_LEASE_MS,
                         ],
                     )?;
-                    tx.execute(
+                    let updated = tx.execute(
                         r#"
                         UPDATE subtasks
                         SET state = ?2, current_claim_id = ?3, updated_at = ?4
@@ -1391,31 +1366,21 @@ impl Covey {
                             subtask_state_name(SubtaskState::Available),
                         ],
                     )?;
+                    if updated != 1 {
+                        return Err(CoveyError::IllegalTransition {
+                            from: SubtaskState::Available.into(),
+                            to: SubtaskState::InProgress.into(),
+                            object: ObjectType::Subtask,
+                        });
+                    }
                     let archive_paths = req
                         .paths()
                         .iter()
                         .map(ToString::to_string)
                         .collect::<Vec<_>>();
                     for archive_path in &archive_paths {
-                        let reservation_id = crate::model::make_id("reservation");
-                        tx.execute(
-                            r#"
-                            INSERT INTO reservations (
-                                reservation_id, owner_subtask_id, scope_class, scope_key,
-                                lease_deadline, state, created_at, updated_at
-                            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
-                            "#,
-                            params![
-                                reservation_id,
-                                cleanup_subtask_id,
-                                scope_class_name(ScopeClass::Subtree),
-                                archive_path,
-                                lease_deadline,
-                                reservation_state_name(crate::model::ReservationState::Active),
-                                now,
-                            ],
-                        )?;
-                        let cleanup_queue_id = QueueId::parse("queue-openspec-archive-cleanup")?;
+                        let cleanup_queue_id =
+                            QueueId::parse("queue-openspec-archive-cleanup")?;
                         let reservation_req =
                             crate::model::RequestReservationReq::try_from_raw_parts(
                                 req.session_token.as_str(),
@@ -1433,6 +1398,41 @@ impl Covey {
                                 queue_id: cleanup_queue_id,
                                 reason,
                             })?;
+                        let scope_key = normalize_scope_key(ScopeClass::Subtree, archive_path)?;
+                        ensure_length("reservation_scope_key", &scope_key, MAX_PATH_LEN)?;
+                        let overlaps = find_overlapping_reservations_tx(
+                            tx,
+                            &crate::model::OverlapCandidate::new(
+                                ScopeClass::Subtree,
+                                scope_key.clone(),
+                                Vec::new(),
+                            ),
+                        )?;
+                        let reservation_id = crate::model::make_id("reservation");
+                        tx.execute(
+                            r#"
+                            INSERT INTO reservations (
+                                reservation_id, owner_subtask_id, scope_class, scope_key,
+                                lease_deadline, state, created_at, updated_at
+                            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+                            "#,
+                            params![
+                                reservation_id,
+                                cleanup_subtask_id,
+                                scope_class_name(ScopeClass::Subtree),
+                                scope_key,
+                                lease_deadline,
+                                reservation_state_name(crate::model::ReservationState::Active),
+                                now,
+                            ],
+                        )?;
+                        record_reservation_overlap_conflicts(
+                            tx,
+                            &reservation_id,
+                            &reservation_req,
+                            &overlaps,
+                            now,
+                        )?;
                         append_session_event(
                             tx,
                             EventType::ReservationRequested,
@@ -1593,37 +1593,15 @@ impl Covey {
                             req.cleanup_claim_id.as_str(),
                         ],
                     )?;
-                    tx.execute(
-                        r#"
-                        UPDATE claims
-                        SET state = ?2, updated_at = ?3
-                        WHERE claim_id = ?1 AND state = ?4
-                        "#,
-                        params![
-                            req.cleanup_claim_id.as_str(),
-                            claim_state_name(ClaimState::Released),
-                            now,
-                            claim_state_name(ClaimState::Held),
-                        ],
-                    )?;
-                    release_active_reservations_for_subtask_tx(
-                        tx,
-                        cleanup_subtask_id.as_str(),
-                        now,
-                    )?;
-                    tx.execute(
-                        r#"
-                        UPDATE subtasks
-                        SET state = ?2, current_claim_id = NULL, updated_at = ?3
-                        WHERE subtask_id = ?1 AND current_claim_id = ?4
-                        "#,
-                        params![
-                            cleanup_subtask_id.as_str(),
-                            subtask_state_name(SubtaskState::Abandoned),
-                            now,
-                            req.cleanup_claim_id.as_str(),
-                        ],
-                    )?;
+                    // The archive proof is the settlement of the cleanup work, and
+                    // the subtask ends `abandoned`: `applied` needs an artifact
+                    // digest a cleanup row does not have, and `completed` is refused
+                    // for this kind by the subtasks CHECK and the row decoding
+                    // gates. The parent meta task still closes `done`, because its
+                    // closure counts work subtasks. The helper closes the claim,
+                    // releases the reservations with their overlaps, and clears the
+                    // claim pointer in one statement.
+                    settle_cleanup_subtask_tx(tx, cleanup_subtask_id.as_str(), now)?;
                     let release_req = ReleaseClaimReq::try_from_raw_parts(
                         req.session_token.as_str(),
                         req.cleanup_claim_id.as_str(),
@@ -1672,6 +1650,12 @@ impl Covey {
     }
 
     /// Supersedes a queued or in-flight apply item.
+    ///
+    /// The queue row leaves the apply queue, and the work subtask that named
+    /// this artifact leaves `ready_for_apply` for `abandoned`, because every
+    /// apply scan starts from that subtask state: a superseded artifact is
+    /// never auto-requeued. A replacement artifact digest is settled by its own
+    /// new queue row, never by reviving this one.
     pub fn supersede_queue_item(&self, req: SupersedeQueueItemReq) -> Result<()> {
         let started_at = Instant::now();
         let result = self.with_write_tx(|tx, now| {
@@ -1708,6 +1692,7 @@ impl Covey {
                             object: ObjectType::ReadyQueue,
                         });
                     }
+                    supersede_ready_for_apply_subtask_tx(tx, &item, now)?;
                     append_session_event(
                         tx,
                         EventType::ReadyQueueSuperseded,
@@ -1758,8 +1743,8 @@ impl Covey {
             ReadyQueueMetrics::new(
                 queued_count.max(0) as usize,
                 in_flight_count.max(0) as usize,
-                oldest_queued.map(|created_at| (now - created_at).max(0)),
-                oldest_in_flight.map(|created_at| (now - created_at).max(0)),
+                oldest_queued.map(|created_at| now.saturating_sub(created_at)),
+                oldest_in_flight.map(|created_at| now.saturating_sub(created_at)),
             )
             .map_err(|reason| CoveyError::InvalidReadyQueueMetrics { reason })
         });
@@ -1780,6 +1765,7 @@ impl Covey {
     ) -> Result<LandingAuthorizationStatus> {
         let started_at = Instant::now();
         let session_token_for_log = req.session_token.clone();
+        let wall_now = self.clock.wall_now_ms();
         let result = self.with_read_tx(|tx| {
             let session = require_role(
                 tx,
@@ -1821,27 +1807,20 @@ impl Covey {
                 });
             }
             if item.state() == ReadyQueueState::InFlight {
-                let queue_owner = item
-                    .claimed_by_session_token()
-                    .map(crate::model::SessionToken::parse)
-                    .transpose()?
-                    .ok_or_else(|| CoveyError::ApplyGateEvidenceMissing {
-                        queue_id: queue_id.clone(),
-                        reason: "landing authorization in-flight queue item has no owner"
-                            .to_owned(),
-                    })?;
-                if queue_owner != session.session_token {
-                    return Err(CoveyError::NotQueueClaimOwner {
-                        session_token: session.session_token,
-                        queue_owner,
-                    });
-                }
+                require_live_in_flight_queue_claim(
+                    tx,
+                    &item,
+                    &session.session_token,
+                    req.claim_fence_seq,
+                    wall_now,
+                )?;
                 let live_evidence = require_live_apply_gate_evidence(tx, &item, &session)?;
                 require_recorded_apply_verification(
                     tx,
                     &item,
                     &live_evidence,
                     req.claim_fence_seq,
+                    &session.session_token,
                 )?;
             }
 
@@ -1912,101 +1891,23 @@ impl Covey {
         let started_at = Instant::now();
         let session_token_for_log = req.session_token.clone();
         let result = self.with_write_tx(|tx, now| {
-            let session = require_role(
+            // The request carries no caller idempotency key, so the receipt's own
+            // content is the key: a byte-identical replay returns the recorded
+            // answer without re-validating or rewriting, while a divergent receipt
+            // is a different mutation and still meets the recorded row.
+            let receipt_key = format!(
+                "landing-receipt:{}",
+                blake3::hash(serde_json::to_string(&req)?.as_bytes()).to_hex()
+            );
+            crate::store::with_idempotent_mutation(
                 tx,
                 &req.session_token,
-                &[SessionRole::ApplyGate, SessionRole::Orchestrator],
-            )?;
-            let item = load_queue_item_tx(tx, req.queue_id.as_str())?;
-            let queue_id = QueueId::parse(item.queue_id())?;
-            if !matches!(
-                item.state(),
-                ReadyQueueState::InFlight | ReadyQueueState::Applied
-            ) {
-                return Err(CoveyError::ApplyGateEvidenceMissing {
-                    queue_id,
-                    reason: "landing receipt requires an in-flight or applied queue item"
-                        .to_owned(),
-                });
-            }
-            if item.artifact_digest() != req.artifact_digest {
-                return Err(CoveyError::ApplyGateEvidenceMissing {
-                    queue_id,
-                    reason: "landing receipt artifact digest does not match queue item".to_owned(),
-                });
-            }
-            if item.claim_fence_seq() != Some(req.claim_fence_seq.get()) {
-                return Err(CoveyError::ApplyGateEvidenceMissing {
-                    queue_id,
-                    reason: "landing receipt claim fence does not match queue item".to_owned(),
-                });
-            }
-            if item.state() == ReadyQueueState::InFlight {
-                let queue_owner = item
-                    .claimed_by_session_token()
-                    .map(crate::model::SessionToken::parse)
-                    .transpose()?
-                    .ok_or_else(|| CoveyError::ApplyGateEvidenceMissing {
-                        queue_id: queue_id.clone(),
-                        reason: "landing receipt in-flight queue item has no owner".to_owned(),
-                    })?;
-                if queue_owner != session.session_token {
-                    return Err(CoveyError::NotQueueClaimOwner {
-                        session_token: session.session_token,
-                        queue_owner,
-                    });
-                }
-                let live_evidence = require_live_apply_gate_evidence(tx, &item, &session)?;
-                require_recorded_apply_verification(
-                    tx,
-                    &item,
-                    &live_evidence,
-                    req.claim_fence_seq,
-                )?;
-            }
-            let existing_receipt = tx
-                .query_row(
-                    r#"
-                    SELECT target_ref, landed_commit_oid
-                    FROM landing_receipts
-                    WHERE queue_id = ?1
-                      AND artifact_digest = ?2
-                    LIMIT 1
-                    "#,
-                    params![req.queue_id.as_str(), req.artifact_digest.as_str()],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-                )
-                .optional()?;
-            if let Some((target_ref, landed_commit_oid)) = existing_receipt {
-                if target_ref == req.target_ref.as_str()
-                    && landed_commit_oid == req.landed_commit_oid.as_str()
-                {
-                    return Ok(());
-                }
-                return Err(CoveyError::ApplyGateEvidenceMissing {
-                    queue_id,
-                    reason: "landing receipt already recorded with different target or commit"
-                        .to_owned(),
-                });
-            }
-            tx.execute(
-                r#"
-                INSERT INTO landing_receipts (
-                    queue_id, artifact_digest, claim_fence_seq, target_ref, landed_commit_oid,
-                    recorded_by_session, created_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                "#,
-                params![
-                    req.queue_id.as_str(),
-                    req.artifact_digest.as_str(),
-                    req.claim_fence_seq,
-                    req.target_ref.as_str(),
-                    req.landed_commit_oid.as_str(),
-                    req.session_token.as_str(),
-                    now,
-                ],
-            )?;
-            Ok(())
+                "record_landing_receipt",
+                &receipt_key,
+                &req,
+                crate::model::TimestampMs::parse(now)?,
+                || record_landing_receipt_tx(tx, now, &req),
+            )
         });
         self.log_operation(
             "record_landing_receipt",
@@ -2188,6 +2089,7 @@ fn load_cleanup_claim_for_change_tx(
     openspec_change_id: &OpenSpecChangeId,
     open_archive_blockers: Vec<OpenSpecArchiveStatus>,
     lease_now: i64,
+    session_token: &SessionToken,
 ) -> Result<Option<OpenSpecArchiveCleanupClaim>> {
     let row = tx
         .query_row(
@@ -2212,18 +2114,29 @@ fn load_cleanup_claim_for_change_tx(
     };
     let claim = tx
         .query_row(
-            "SELECT fence_seq FROM claims WHERE claim_id = ?1 AND state = ?2 AND lease_deadline > ?3",
+            "SELECT fence_seq, owner_session_token FROM claims WHERE claim_id = ?1 AND state = ?2 AND lease_deadline > ?3",
             params![
                 cleanup_claim_id,
                 claim_state_name(ClaimState::Held),
                 lease_now,
             ],
-            |row| row.get::<_, i64>(0),
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
         )
         .optional()?;
-    let Some(claim) = claim else {
+    let Some((claim, owner)) = claim else {
         return Ok(None);
     };
+    // Only the session holding the live claim may reuse it. A live claim held
+    // by another session is refused rather than retired: its owner is still
+    // working, and handing over its id or fence would let two sessions settle
+    // one archive.
+    let claim_owner = SessionToken::parse(owner)?;
+    if claim_owner != *session_token {
+        return Err(CoveyError::NotClaimOwner {
+            session_token: session_token.clone(),
+            claim_owner,
+        });
+    }
     let archive_paths = serde_json::from_str::<Vec<String>>(&archive_paths_json)?
         .into_iter()
         .map(crate::model::RepoopsPath::parse)
@@ -2301,58 +2214,6 @@ fn retire_stale_cleanup_claim_for_change_tx(
     Ok(())
 }
 
-fn reusable_cleanup_claim_id_tx(
-    tx: &Transaction<'_>,
-    openspec_change_id: &OpenSpecChangeId,
-    cleanup_subtask_id: &str,
-) -> Result<Option<String>> {
-    let current_claim_id = tx
-        .query_row(
-            r#"
-            SELECT s.current_claim_id
-            FROM subtasks s
-            JOIN claims c ON c.claim_id = s.current_claim_id
-            WHERE s.subtask_id = ?1
-              AND c.state = ?2
-            "#,
-            params![cleanup_subtask_id, claim_state_name(ClaimState::Held)],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?;
-    if current_claim_id.is_some() {
-        return Ok(current_claim_id);
-    }
-
-    let claim_id = tx
-        .query_row(
-            r#"
-            SELECT cleanup_claim_id
-            FROM openspec_archive_cleanup_claims
-            WHERE openspec_change_id = ?1
-            "#,
-            params![openspec_change_id.as_str()],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?;
-    if claim_id.is_some() {
-        return Ok(claim_id);
-    }
-
-    tx.query_row(
-        r#"
-        SELECT claim_id
-        FROM claims
-        WHERE subtask_id = ?1
-        ORDER BY updated_at DESC, created_at DESC, claim_id DESC
-        LIMIT 1
-        "#,
-        params![cleanup_subtask_id],
-        |row| row.get::<_, String>(0),
-    )
-    .optional()
-    .map_err(Into::into)
-}
-
 fn cleanup_subtask_id_for_change_tx(
     tx: &Transaction<'_>,
     openspec_change_id: &OpenSpecChangeId,
@@ -2418,7 +2279,7 @@ fn archived_cleanup_finish_tx(
         .into_iter()
         .map(QueueId::parse)
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    release_active_reservations_for_subtask_tx(tx, &cleanup_subtask_id, now)?;
+    settle_cleanup_subtask_tx(tx, &cleanup_subtask_id, now)?;
     Ok(OpenSpecArchiveCleanupFinish {
         openspec_change_id: req.openspec_change_id.clone(),
         archive_proof_digest: req.archive_proof_digest.clone(),
@@ -2450,6 +2311,114 @@ fn release_active_reservations_for_subtask_tx(
     Ok(())
 }
 
+/// Ends the cleanup claim's hold on its subtask and retires the work.
+///
+/// A cleanup row carries no artifact, so neither settled state is representable:
+/// `applied` needs an artifact digest, and `completed` is refused four times
+/// over — the subtasks CHECK requires `kind = 'work'` for it, the CHECK on that
+/// state requires a `direct` NULL-artifact or `reviewed` artifact row,
+/// `ensure_allowed_for_kind` rejects `(Cleanup, Completed)`, and
+/// `ensure_allowed_for_completion_policy` rejects `CanonicalApply + Completed`.
+/// The transition table lists no terminal edge for a cleanup subtask for the
+/// same reason. The work therefore ends `abandoned`, holding no claim and no
+/// reservation, and the parent meta task still closes `done` because its closure
+/// counts work subtasks. The detach primitive closes the held claim and releases
+/// the path reservations with their overlaps; the update clears
+/// `current_claim_id` in the same statement because a detached subtask holds
+/// nothing. A subtask already abandoned is left as it is, so a replay is
+/// idempotent.
+fn settle_cleanup_subtask_tx(
+    tx: &Transaction<'_>,
+    cleanup_subtask_id: &str,
+    now: i64,
+) -> Result<()> {
+    let subtask = load_subtask_tx(tx, cleanup_subtask_id)?;
+    detach_subtask_claim_and_reservations_tx(tx, cleanup_subtask_id, ClaimState::Released, now)?;
+    if subtask.state() == SubtaskState::Abandoned {
+        return Ok(());
+    }
+    ensure_transition(
+        subtask.state(),
+        SubtaskState::Abandoned,
+        ObjectType::Subtask,
+        matches!(
+            subtask.state(),
+            SubtaskState::Available | SubtaskState::InProgress
+        ),
+    )?;
+    let updated = tx.execute(
+        r#"
+        UPDATE subtasks
+        SET state = ?2, current_claim_id = NULL, updated_at = ?3
+        WHERE subtask_id = ?1 AND state = ?4
+        "#,
+        params![
+            cleanup_subtask_id,
+            subtask_state_name(SubtaskState::Abandoned),
+            now,
+            subtask_state_name(subtask.state()),
+        ],
+    )?;
+    if updated != 1 {
+        return Err(CoveyError::IllegalTransition {
+            from: subtask.state().into(),
+            to: SubtaskState::Abandoned.into(),
+            object: ObjectType::Subtask,
+        });
+    }
+    refresh_meta_task_state(tx, &subtask.meta_task_id, now)
+}
+
+/// Retires the work subtask that named a superseded artifact.
+///
+/// The subtask ends `abandoned`, the detached state that records work dropped
+/// without settlement, and the claim it still holds, if any, is released
+/// through the shared detach primitive before the state changes. The update
+/// clears `current_claim_id` in the same statement because a detached subtask
+/// holds nothing.
+fn supersede_ready_for_apply_subtask_tx(
+    tx: &Transaction<'_>,
+    item: &ReadyQueueItem,
+    now: i64,
+) -> Result<()> {
+    let subtask = load_subtask_tx(tx, item.subtask_id())?;
+    if subtask.state() != SubtaskState::ReadyForApply
+        || subtask.artifact_digest().map(AsRef::as_ref) != Some(item.artifact_digest())
+    {
+        return Ok(());
+    }
+    ensure_transition(
+        subtask.state(),
+        SubtaskState::Abandoned,
+        ObjectType::Subtask,
+        true,
+    )?;
+    detach_subtask_claim_and_reservations_tx(
+        tx,
+        subtask.subtask_id.as_str(),
+        ClaimState::Released,
+        now,
+    )?;
+    let updated = tx.execute(
+        "UPDATE subtasks SET state = ?2, current_claim_id = NULL, updated_at = ?3 WHERE subtask_id = ?1 AND state = ?4 AND artifact_digest = ?5",
+        params![
+            subtask.subtask_id.as_str(),
+            subtask_state_name(SubtaskState::Abandoned),
+            now,
+            subtask_state_name(SubtaskState::ReadyForApply),
+            item.artifact_digest()
+        ],
+    )?;
+    if updated != 1 {
+        return Err(CoveyError::IllegalTransition {
+            from: subtask.state().into(),
+            to: SubtaskState::Abandoned.into(),
+            object: ObjectType::Subtask,
+        });
+    }
+    refresh_meta_task_state(tx, &subtask.meta_task_id, now)
+}
+
 fn enqueue_orphaned_ready_for_apply_items_tx(
     tx: &Transaction<'_>,
     session_token: &SessionToken,
@@ -2479,7 +2448,7 @@ fn enqueue_orphaned_ready_for_apply_items_tx(
               FROM ready_queue q
               WHERE q.subtask_id = s.subtask_id
                 AND q.artifact_digest = s.artifact_digest
-                AND q.state IN (?7, ?8, ?9)
+                AND q.state IN (?7, ?8, ?9, ?13)
           )
         ORDER BY s.updated_at ASC, s.created_at ASC
         "#,
@@ -2498,6 +2467,7 @@ fn enqueue_orphaned_ready_for_apply_items_tx(
             artifact_kind_name(ArtifactKind::PatchBundle),
             artifact_kind_name(ArtifactKind::IsolatedCommitRef),
             artifact_kind_name(ArtifactKind::TreeBundle),
+            ready_queue_state_name(ReadyQueueState::Superseded),
         ],
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
     )?;
@@ -3136,6 +3106,193 @@ fn load_approved_review_evidence_tx(
     })
 }
 
+/// Applies one landing receipt inside the caller's write transaction.
+///
+/// The receipt row is the authoritative settlement record for a landed commit;
+/// the event appended behind it is the audit trail. A receipt is bound to the
+/// queue artifact and to the claim fence that produced it, so a receipt written
+/// under one fence can never satisfy a request presenting another.
+fn record_landing_receipt_tx(
+    tx: &Transaction<'_>,
+    now: i64,
+    req: &RecordLandingReceiptReq,
+) -> Result<()> {
+    let lease_now = advance_lease_clock(tx, now)?;
+    let session = require_role(
+        tx,
+        &req.session_token,
+        &[SessionRole::ApplyGate, SessionRole::Orchestrator],
+    )?;
+    let item = load_queue_item_tx(tx, req.queue_id.as_str())?;
+    let queue_id = QueueId::parse(item.queue_id())?;
+    if !matches!(
+        item.state(),
+        ReadyQueueState::InFlight | ReadyQueueState::Applied
+    ) {
+        return Err(CoveyError::ApplyGateEvidenceMissing {
+            queue_id,
+            reason: "landing receipt requires an in-flight or applied queue item".to_owned(),
+        });
+    }
+    if item.artifact_digest() != req.artifact_digest {
+        return Err(CoveyError::ApplyGateEvidenceMissing {
+            queue_id,
+            reason: "landing receipt artifact digest does not match queue item".to_owned(),
+        });
+    }
+    if item.claim_fence_seq() != Some(req.claim_fence_seq.get()) {
+        return Err(CoveyError::ApplyGateEvidenceMissing {
+            queue_id,
+            reason: "landing receipt claim fence does not match queue item".to_owned(),
+        });
+    }
+    if item.state() == ReadyQueueState::InFlight {
+        require_live_in_flight_queue_claim(
+            tx,
+            &item,
+            &session.session_token,
+            req.claim_fence_seq,
+            lease_now,
+        )?;
+    }
+    // An applied item keeps its fence but owns no live claim, so ownership and
+    // lease cannot be re-proven there. Its review evidence must still be live,
+    // or the receipt would settle a landing the store can no longer justify.
+    let live_evidence = require_live_apply_gate_evidence(tx, &item, &session)?;
+    require_recorded_apply_verification(
+        tx,
+        &item,
+        &live_evidence,
+        req.claim_fence_seq,
+        &session.session_token,
+    )?;
+    let existing_receipt = tx
+        .query_row(
+            r#"
+            SELECT claim_fence_seq, target_ref, landed_commit_oid
+            FROM landing_receipts
+            WHERE queue_id = ?1
+              AND artifact_digest = ?2
+            LIMIT 1
+            "#,
+            params![req.queue_id.as_str(), req.artifact_digest.as_str()],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    if let Some((receipt_fence, target_ref, landed_commit_oid)) = existing_receipt {
+        if receipt_fence != req.claim_fence_seq.get() {
+            return Err(CoveyError::ApplyGateEvidenceMissing {
+                queue_id,
+                reason: "landing receipt already recorded for a different claim fence".to_owned(),
+            });
+        }
+        if target_ref == req.target_ref.as_str()
+            && landed_commit_oid == req.landed_commit_oid.as_str()
+        {
+            return Ok(());
+        }
+        return Err(CoveyError::ApplyGateEvidenceMissing {
+            queue_id,
+            reason: "landing receipt already recorded with different target or commit".to_owned(),
+        });
+    }
+    tx.execute(
+        r#"
+        INSERT INTO landing_receipts (
+            queue_id, artifact_digest, claim_fence_seq, target_ref, landed_commit_oid,
+            recorded_by_session, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        "#,
+        params![
+            req.queue_id.as_str(),
+            req.artifact_digest.as_str(),
+            req.claim_fence_seq,
+            req.target_ref.as_str(),
+            req.landed_commit_oid.as_str(),
+            req.session_token.as_str(),
+            now,
+        ],
+    )?;
+    append_session_event(
+        tx,
+        EventType::LandingReceiptRecorded,
+        ObjectType::ReadyQueue,
+        req.queue_id.as_str(),
+        req.session_token.as_str(),
+        req,
+        now,
+    )
+}
+
+/// Requires the presented claim to be the live in-flight claim on `item`.
+///
+/// One queue claim belongs to one ApplyGate session, under one fence, for one
+/// lease, and every fenced apply-side call re-proves that here: a call that
+/// presents another session's fence, a fence the queue item never issued, or a
+/// claim whose lease has run out is refused instead of settling evidence it
+/// never earned. The lease tick is read from the store and ratcheted to
+/// `wall_now_ms`, so a read path sees the deadline the next write would use.
+fn require_live_in_flight_queue_claim(
+    tx: &Transaction<'_>,
+    item: &ReadyQueueItem,
+    session_token: &SessionToken,
+    claim_fence_seq: FenceSeq,
+    wall_now_ms: i64,
+) -> Result<()> {
+    let queue_id = QueueId::parse(item.queue_id())?;
+    if item.state() != ReadyQueueState::InFlight {
+        return Err(CoveyError::ApplyGateEvidenceMissing {
+            queue_id,
+            reason: "apply gate evidence requires the current in-flight queue item".to_owned(),
+        });
+    }
+    let queue_owner = item
+        .claimed_by_session_token()
+        .map(SessionToken::parse)
+        .transpose()?
+        .ok_or_else(|| CoveyError::ApplyGateEvidenceMissing {
+            queue_id: queue_id.clone(),
+            reason: "in-flight queue item has no claiming session".to_owned(),
+        })?;
+    if queue_owner != *session_token {
+        return Err(CoveyError::NotQueueClaimOwner {
+            session_token: session_token.clone(),
+            queue_owner,
+        });
+    }
+    let expected_fence =
+        item.claim_fence_seq()
+            .ok_or_else(|| CoveyError::ApplyGateEvidenceMissing {
+                queue_id: queue_id.clone(),
+                reason: "in-flight queue item has no claim fence".to_owned(),
+            })?;
+    if expected_fence != claim_fence_seq.get() {
+        return Err(CoveyError::StaleFenceToken {
+            expected: expected_fence,
+            provided: claim_fence_seq.get(),
+        });
+    }
+    let claim_lease_deadline =
+        item.claim_lease_deadline()
+            .ok_or_else(|| CoveyError::ApplyGateEvidenceMissing {
+                queue_id,
+                reason: "in-flight queue item has no claim lease".to_owned(),
+            })?;
+    let lease_now = crate::store::effective_lease_now_read(tx, wall_now_ms)?;
+    if claim_lease_deadline <= lease_now {
+        return Err(CoveyError::LeaseExpired {
+            object_id: item.queue_id().to_owned(),
+        });
+    }
+    Ok(())
+}
+
 fn require_live_apply_gate_evidence(
     tx: &Transaction<'_>,
     item: &ReadyQueueItem,
@@ -3380,6 +3537,7 @@ fn require_recorded_apply_verification(
     item: &ReadyQueueItem,
     evidence: &LiveApplyGateEvidence,
     claim_fence_seq: FenceSeq,
+    recorded_by_session: &SessionToken,
 ) -> Result<()> {
     let queue_id = QueueId::parse(item.queue_id())?;
     let exists = tx
@@ -3392,6 +3550,7 @@ fn require_recorded_apply_verification(
               AND review_id = ?3
               AND findings_digest = ?4
               AND claim_fence_seq = ?5
+              AND recorded_by_session = ?6
             LIMIT 1
             "#,
             params![
@@ -3399,7 +3558,8 @@ fn require_recorded_apply_verification(
                 item.artifact_digest(),
                 evidence.review_id.as_str(),
                 evidence.findings_digest.as_str(),
-                claim_fence_seq.get()
+                claim_fence_seq.get(),
+                recorded_by_session.as_str()
             ],
             |_| Ok(()),
         )
@@ -3408,7 +3568,7 @@ fn require_recorded_apply_verification(
         return Err(CoveyError::ApplyGateEvidenceMissing {
             queue_id,
             reason:
-                "accepted apply verifier verdict not recorded for queue artifact review and fence"
+                "accepted apply verifier verdict not recorded by this apply-gate session for queue artifact review and fence"
                     .to_owned(),
         });
     }

@@ -6,6 +6,9 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 pub(crate) fn load_source(project_root: &Path, change_id: &str) -> Result<SourceSnapshot> {
+    if !is_valid_change_id(change_id) {
+        return Err(invalid_change_id_error(change_id));
+    }
     let change_path = project_root
         .join("openspec")
         .join("changes")
@@ -63,6 +66,22 @@ pub(crate) fn load_source(project_root: &Path, change_id: &str) -> Result<Source
         requirements,
         scenarios,
     })
+}
+
+/// A change id names exactly one directory: no separators, no parent-dir escape, no control bytes.
+pub(crate) fn is_valid_change_id(change_id: &str) -> bool {
+    if change_id.is_empty() || change_id.contains('\\') || change_id.chars().any(char::is_control) {
+        return false;
+    }
+    let mut components = Path::new(change_id).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+}
+
+pub(crate) fn invalid_change_id_error(change_id: &str) -> BetterDroidError {
+    BetterDroidError::InvalidSource {
+        path: change_id.escape_default().to_string(),
+        detail: "invalid_change_id: change id must be a single path segment".to_owned(),
+    }
 }
 
 pub(crate) fn parse_schema_name(text: &str) -> Option<String> {
@@ -396,24 +415,80 @@ pub(crate) fn resolve_output_dir(
     source: &SourceSnapshot,
     output_dir: Option<&PathBuf>,
 ) -> Result<PathBuf> {
-    let default_output = generated_mission_dir(project_root, &source.change_id);
-    let requested = output_dir.map_or(default_output, |dir| {
-        if dir.is_absolute() {
-            dir.clone()
-        } else {
-            project_root.join(dir)
-        }
-    });
-    let normalized = normalize_path_lossy(&requested);
-    let normalized_root = normalize_path_lossy(project_root);
-    if !normalized.starts_with(&normalized_root)
-        || is_openspec_change_mission_dir(&normalized, &normalized_root)
-    {
-        return Err(BetterDroidError::OutputPathEscape {
-            path: requested.display().to_string(),
-        });
+    // Confine against one absolute root: a relative flag such as `.` or `../proj` must admit and
+    // refuse exactly what its absolute spelling would.
+    let root = std::path::absolute(project_root).map_err(|error| BetterDroidError::Io {
+        path: project_root.display().to_string(),
+        source: error,
+    })?;
+    let requested = output_dir.map_or_else(
+        || generated_mission_dir(&root, &source.change_id),
+        |dir| {
+            if dir.is_absolute() {
+                dir.clone()
+            } else {
+                root.join(dir)
+            }
+        },
+    );
+    let escape = |path: &Path| BetterDroidError::OutputPathEscape {
+        path: path.display().to_string(),
+    };
+    let normalized_root = normalize_path_lossy(&root);
+    if normalized_root.as_os_str().is_empty() {
+        return Err(escape(&root));
     }
-    Ok(normalized)
+    // Resolve component by component: `..` may not climb above the root marker, so a path can
+    // never be normalized out of the project and back in.
+    let mut normalized = PathBuf::new();
+    let mut depth = 0usize;
+    let mut floor = 0usize;
+    for component in requested.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if depth <= floor {
+                    return Err(escape(&requested));
+                }
+                normalized.pop();
+                depth -= 1;
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                if depth != floor {
+                    return Err(escape(&requested));
+                }
+                normalized.push(component.as_os_str());
+                depth += 1;
+                floor = depth;
+            }
+            Component::Normal(part) => {
+                normalized.push(part);
+                depth += 1;
+            }
+        }
+    }
+    // Equality is refused so `--output .` cannot name the project root itself.
+    let confined = !normalized.as_os_str().is_empty()
+        && normalized.starts_with(&normalized_root)
+        && normalized != normalized_root;
+    if !confined {
+        return Err(escape(&requested));
+    }
+    if is_openspec_change_mission_dir(&normalized, &normalized_root) {
+        return Err(escape(&requested));
+    }
+    // Keep the caller's spelling: a relative project root yields an output spelled under it, so
+    // the compile report keeps relative artifact paths.
+    let relative = normalized
+        .strip_prefix(&normalized_root)
+        .unwrap_or(&normalized);
+    let mut resolved = if project_root.is_absolute() {
+        normalized_root
+    } else {
+        project_root.to_path_buf()
+    };
+    resolved.push(relative);
+    Ok(resolved)
 }
 
 pub(crate) fn generated_mission_dir(project_root: &Path, change_id: &str) -> PathBuf {

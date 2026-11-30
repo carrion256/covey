@@ -822,6 +822,16 @@ fn collect_active_generated_member_reservation_ids(
     Ok(())
 }
 
+/// Ids bound into one `IN (...)` statement. SQLite's classic limit is 999
+/// statement parameters and its modern default 32766; 500 stays inside both.
+const RESERVATION_ID_CHUNK: usize = 500;
+
+/// Reads the named reservations, oldest first.
+///
+/// Ids are read in bounded chunks, so a large id set never exceeds SQLite's
+/// statement-parameter limit. The merged rows are re-sorted on `created_at`,
+/// then on `reservation_id` so ties are stable, and de-duplicated, which is
+/// the order and the row set the single statement produced.
 fn load_reservations_by_ids_tx(
     tx: &Transaction<'_>,
     reservation_ids: Vec<String>,
@@ -850,8 +860,10 @@ fn load_reservations_by_ids_tx(
         let rows = stmt.query_map(params![reservation_id], map_reservation)?;
         return collect_rows(rows);
     }
-    let sql = format!(
-        r#"
+    let mut reservations = Vec::with_capacity(reservation_ids.len());
+    for chunk in reservation_ids.chunks(RESERVATION_ID_CHUNK) {
+        let sql = format!(
+            r#"
         SELECT r.reservation_id, r.owner_subtask_id, r.scope_class, r.scope_key,
                CASE
                    WHEN r.scope_class = 'generated_set' THEN COALESCE((
@@ -864,13 +876,20 @@ fn load_reservations_by_ids_tx(
                r.lease_deadline, r.state, r.created_at, r.updated_at
         FROM reservations r
         WHERE r.reservation_id IN ({})
-        ORDER BY r.created_at ASC
         "#,
-        sql_placeholders(reservation_ids.len())
-    );
-    let mut stmt = tx.prepare(&sql)?;
-    let rows = stmt.query_map(params_from_iter(reservation_ids.iter()), map_reservation)?;
-    collect_rows(rows)
+            sql_placeholders(chunk.len())
+        );
+        let mut stmt = tx.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(chunk.iter()), map_reservation)?;
+        reservations.extend(collect_rows(rows)?);
+    }
+    reservations.sort_by(|left, right| {
+        left.created_at()
+            .cmp(&right.created_at())
+            .then_with(|| left.reservation_id.cmp(&right.reservation_id))
+    });
+    reservations.dedup_by(|left, right| left.reservation_id == right.reservation_id);
+    Ok(reservations)
 }
 
 fn repoops_path_ancestor_scope_keys(paths: &[String]) -> Vec<String> {

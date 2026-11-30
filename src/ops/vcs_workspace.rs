@@ -1,5 +1,3 @@
-#![cfg_attr(coverage_nightly, coverage(off))]
-
 use std::time::Instant;
 
 use rusqlite::{OptionalExtension, Transaction, params};
@@ -13,7 +11,7 @@ use crate::{
         vcs_workspace_state_name,
     },
     queries::{collect_rows, deserialize_row},
-    store::append_session_event,
+    store::{append_session_event, limit_as_i64},
     validators::{MAX_OBJECT_ID_LEN, ensure_length, require_role},
 };
 
@@ -252,6 +250,7 @@ impl Covey {
         older_than_updated_at_ms: i64,
         limit: usize,
     ) -> Result<Vec<VcsWorkspace>> {
+        let limit = limit_as_i64("limit", limit)?;
         self.with_read_tx(|tx| {
             let mut stmt = tx.prepare(
                 r#"
@@ -271,7 +270,7 @@ impl Covey {
                     vcs_workspace_state_name(crate::model::VcsWorkspaceState::CleanupAllowed),
                     vcs_workspace_state_name(crate::model::VcsWorkspaceState::Retained),
                     older_than_updated_at_ms.max(0),
-                    limit as i64,
+                    limit,
                 ],
                 deserialize_row::<VcsWorkspace>,
             )?;

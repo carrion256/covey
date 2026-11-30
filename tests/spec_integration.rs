@@ -23,7 +23,7 @@ use covey::{
     ReleaseClaimReq, ReleaseReservationReq, RenewClaimReq, RenewReservationReq,
     RequestReservationReq, RequestReviewReq, ReservationOverlapConflictPayload, ResolveConflictReq,
     ScopeClass, SessionRole, SessionState, SessionToken, SettlementTarget, StartSubtaskReq,
-    StateValue, SubmitMetaTaskReq, SubtaskId, SubtaskKind, SubtaskState,
+    StateValue, SubmitMetaTaskReq, SubtaskId, SubtaskKind, SubtaskState, WorkflowProfile,
 };
 use rusqlite::ffi::{SQLITE_TESTCTRL_FAULT_INSTALL, sqlite3_test_control};
 use rusqlite::{Connection, TransactionBehavior, params};
@@ -223,8 +223,21 @@ struct PermissiveReviewFixture {
     review_claim: ClaimResult,
 }
 
+/// The workflow profile that opts into audit-only permissive landing.
+fn permissive_landing_workflow() -> WorkflowProfile {
+    WorkflowProfile {
+        permissive_landing: true,
+        ..WorkflowProfile::default()
+    }
+}
+
 fn seed_permissive_review_fixture(rig: &Rig) -> PermissiveReviewFixture {
-    let covey = rig.covey();
+    let covey = Covey::open_with_clock_and_workflow(
+        &rig.db_path,
+        rig.clock.clone(),
+        permissive_landing_workflow(),
+    )
+    .expect("open covey with permissive landing enabled");
     let (_, subtask_id) = seed_work_subtask(rig);
     let worker = register(
         &covey,
@@ -238,6 +251,7 @@ fn seed_permissive_review_fixture(rig: &Rig) -> PermissiveReviewFixture {
         "reviewer-permissive-landing",
         SessionRole::Reviewer,
     );
+    attest(&covey, &reviewer);
     let work_claim = covey
         .claim_subtask(
             ClaimSubtaskReq::try_from_raw_parts(
@@ -443,6 +457,34 @@ fn permissive_landing_rejects_stale_fence_and_mismatched_artifact() {
         .expect("subtask status");
     assert_eq!(status.subtask().state(), SubtaskState::ReviewPending);
     assert!(!status.readiness().landed);
+}
+
+#[test]
+fn permissive_landing_is_refused_until_the_profile_enables_it() {
+    let rig = Rig::new();
+    let fixture = seed_permissive_review_fixture(&rig);
+    let default_profile = Covey::open_with_clock(&rig.db_path, rig.clock.clone())
+        .expect("reopen covey with the default profile");
+
+    let refused = default_profile.record_permissive_landing_receipt(
+        RecordPermissiveLandingReceiptReq::try_from_raw_parts(
+            fixture.reviewer.clone(),
+            fixture.review_id.clone(),
+            fixture.review_claim.claim_id.clone(),
+            fixture.review_claim.fence_seq,
+            fixture.artifact_digest.clone(),
+            "blake3:default_profile_findings",
+            "refs/heads/main",
+            None,
+            "blake3:4444444444444444444444444444444444444444444444444444444444444444",
+            id_key("record-permissive-default-profile"),
+        )
+        .expect("valid permissive landing request"),
+    );
+    assert!(matches!(
+        refused,
+        Err(CoveyError::CompletionPolicyViolation { .. })
+    ));
 }
 
 fn seed_changes_requested_work_subtask(rig: &Rig) -> String {
@@ -1066,22 +1108,24 @@ fn failed_mutations_do_not_append_event_rows_and_artifact_digests_are_unique() {
             .expect("valid idempotent artifact publication retry"),
         )
         .expect("same artifact publication retry is idempotent");
-    covey
-        .publish_artifact(
-            PublishArtifactReq::try_from_raw_parts(
-                worker.clone(),
-                claim.claim_id.clone(),
-                claim.fence_seq,
-                "blake3:artifact_a".into(),
-                ArtifactKind::PatchBundle,
-                "deadbeef".into(),
-                "artifacts/a-retry.json".into(),
-                "blake3:paths_a".into(),
-                id_key("publish-artifact-retry-new-manifest"),
-            )
-            .expect("valid idempotent artifact publication retry with new manifest"),
+    let manifest_collision = covey.publish_artifact(
+        PublishArtifactReq::try_from_raw_parts(
+            worker.clone(),
+            claim.claim_id.clone(),
+            claim.fence_seq,
+            "blake3:artifact_a".into(),
+            ArtifactKind::PatchBundle,
+            "deadbeef".into(),
+            "artifacts/a-retry.json".into(),
+            "blake3:paths_a".into(),
+            id_key("publish-artifact-retry-new-manifest"),
         )
-        .expect("same artifact retry with a new manifest path is idempotent");
+        .expect("valid artifact publication retry with new manifest"),
+    );
+    assert!(matches!(
+        manifest_collision,
+        Err(CoveyError::ArtifactDigestCollision { digest }) if digest == "blake3:artifact_a"
+    ));
 
     let before_events = covey.fetch_events(0, 100).expect("events").len();
     let collision = covey.publish_artifact(
@@ -1428,38 +1472,44 @@ fn a_mutation_by_another_session_leaves_a_claim_and_its_owner_alone() {
 }
 
 #[test]
-fn a_renewal_to_the_largest_deadline_leaves_a_lease_every_reader_decodes() {
+fn a_renewal_past_the_horizon_is_refused_and_the_original_lease_still_expires() {
     let rig = Rig::new();
     let covey = rig.covey();
     let (worker, claim) = claim_seeded_work(&rig, &covey);
     let (deadline, _duration) = stored_lease(&rig, &claim);
-    let renewed = covey
-        .renew_claim(
-            RenewClaimReq::try_from_raw_parts(
-                worker.clone(),
-                claim.claim_id.clone(),
-                claim.fence_seq,
-                LeaseDurationMs::parse(i64::MAX - deadline).expect("valid lease duration"),
-                id_key("renew-claim"),
-            )
-            .expect("valid renew-claim request"),
+    let refused = covey.renew_claim(
+        RenewClaimReq::try_from_raw_parts(
+            worker.clone(),
+            claim.claim_id.clone(),
+            claim.fence_seq,
+            LeaseDurationMs::parse(i64::MAX - deadline).expect("valid lease duration"),
+            id_key("renew-claim"),
         )
-        .expect("renew to the largest deadline");
-    assert_eq!(renewed.lease_deadline.get(), i64::MAX);
+        .expect("valid renew-claim request"),
+    );
+    assert!(
+        matches!(
+            refused,
+            Err(CoveyError::InvalidLeaseDuration { ref field, .. })
+                if field == "claim_renewal_horizon_ms"
+        ),
+        "a renewal may not push the lease past the renewal horizon: {refused:?}"
+    );
+    assert_eq!(
+        stored_lease(&rig, &claim).0,
+        deadline,
+        "a refused renewal leaves the stored deadline alone"
+    );
 
-    // Past the first deadline the clock plus the stored duration no longer
-    // fits. The extension stops at the largest deadline instead of writing a
-    // value no reader can decode.
+    // The refused extension changed nothing, so the original lease still runs
+    // out and the claim still comes back to its lane.
     rig.tick(20_000);
-    send_heartbeat(&covey, &worker).expect("heartbeat after the renewal");
-
-    assert_eq!(stored_lease(&rig, &claim).0, i64::MAX);
     assert_eq!(
         covey
             .expire_old_claims()
             .expect("the claim still decodes")
             .expired_count,
-        0
+        1
     );
 }
 
@@ -4013,21 +4063,11 @@ fn deciding_review_for_old_artifact_does_not_bless_new_artifact() {
             )
             .expect("valid claim-next request"),
         )
-        .expect("claim review")
-        .expect("review claim");
-    assert_eq!(review_claim.subtask_id, review_subtask_id);
-    assert!(matches!(
-        covey.start_subtask(
-            StartSubtaskReq::try_from_raw_parts(
-                reviewer.clone(),
-                review_claim.claim_id.clone(),
-                review_claim.fence_seq,
-                id_key("start-subtask"),
-            )
-            .expect("valid start-subtask request"),
-        ),
-        Err(CoveyError::IllegalTransition { object, .. }) if object == ObjectType::Review
-    ));
+        .expect("claim review");
+    assert!(
+        review_claim.is_none(),
+        "a review of a superseded artifact is not claimable"
+    );
 
     let status = covey.subtask_status(&subtask_id).expect("status");
     assert_eq!(
@@ -4035,13 +4075,19 @@ fn deciding_review_for_old_artifact_does_not_bless_new_artifact() {
         Some("blake3:b")
     );
     assert_eq!(status.subtask().state(), SubtaskState::ArtifactPublished);
+    let review = status
+        .reviews()
+        .iter()
+        .find(|review| review.review_id() == review_id)
+        .expect("review row");
+    assert_eq!(review.state(), covey::ReviewState::Superseded);
     assert_eq!(
         covey
             .subtask_status(&review_subtask_id)
             .expect("review subtask status")
             .subtask()
             .state(),
-        SubtaskState::Claimed
+        SubtaskState::Abandoned
     );
 }
 

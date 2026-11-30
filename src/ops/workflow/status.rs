@@ -1,6 +1,6 @@
 use std::{str::FromStr, time::Instant};
 
-use rusqlite::{OptionalExtension, Row, params};
+use rusqlite::{Row, params};
 
 use crate::{
     Covey,
@@ -161,7 +161,12 @@ impl Covey {
     ) -> Result<Vec<StuckSubtask>> {
         let started_at = Instant::now();
         let now = self.clock.wall_now_ms();
-        let cutoff = now - older_than_ms.max(0);
+        let cutoff = now.checked_sub(older_than_ms.max(0)).ok_or_else(|| {
+            CoveyError::InvalidLeaseDuration {
+                field: "older_than_ms".to_owned(),
+                provided: older_than_ms,
+            }
+        })?;
         let result = self.with_read_conn(|conn| {
             let mut stmt = conn.prepare(
                 r#"
@@ -203,14 +208,17 @@ impl Covey {
                 LIMIT ?2
                 "#,
             )?;
-            let mut rows = stmt.query(params![cutoff, limit as i64])?;
+            let mut rows = stmt.query(params![
+                cutoff,
+                crate::store::limit_as_i64("list_stuck_subtasks.limit", limit)?
+            ])?;
             let mut stuck = Vec::new();
             while let Some(row) = rows.next()? {
-                match stuck_subtask_from_joined_row(row, now) {
-                    Ok(item) => stuck.push(item),
-                    Err(CoveyError::InvalidObservabilityRow { .. }) => continue,
-                    Err(error) => return Err(error),
-                }
+                let subtask_id = row.get::<_, String>(0)?;
+                let item = stuck_subtask_from_joined_row(row, now).map_err(|error| {
+                    observability_row_error("stuck subtask", &subtask_id, error)
+                })?;
+                stuck.push(item);
             }
             Ok(stuck)
         });
@@ -234,16 +242,13 @@ impl Covey {
         let started_at = Instant::now();
         let wall_now = self.clock.wall_now_ms().max(0);
         let result = self.with_read_conn(|conn| {
-            let lease_now = conn
-                .query_row(
-                    "SELECT last_tick_ms FROM lease_clock WHERE clock_id = 1",
-                    [],
-                    |row| row.get::<_, i64>(0),
-                )
-                .optional()?
-                .unwrap_or(0)
-                .max(wall_now);
-            let lease_cutoff = lease_now + within_ms.max(0);
+            let lease_now = crate::store::effective_lease_now_read(conn, wall_now)?;
+            let lease_cutoff = lease_now.checked_add(within_ms.max(0)).ok_or_else(|| {
+                CoveyError::InvalidLeaseDuration {
+                    field: "within_ms".to_owned(),
+                    provided: within_ms,
+                }
+            })?;
             let mut stmt = conn.prepare(
                 r#"
                 SELECT c.claim_id, c.subtask_id, c.owner_session_token, c.fence_seq,
@@ -267,15 +272,14 @@ impl Covey {
             let mut rows = stmt.query(params![
                 claim_state_name(ClaimState::Held),
                 lease_cutoff,
-                limit as i64
+                crate::store::limit_as_i64("list_expiring_claims.limit", limit)?
             ])?;
             let mut claims = Vec::new();
             while let Some(row) = rows.next()? {
-                match expiring_claim_from_joined_row(row, lease_now) {
-                    Ok(item) => claims.push(item),
-                    Err(CoveyError::InvalidObservabilityRow { .. }) => continue,
-                    Err(error) => return Err(error),
-                }
+                let claim_id = row.get::<_, String>(0)?;
+                let item = expiring_claim_from_joined_row(row, lease_now)
+                    .map_err(|error| observability_row_error("expiring claim", &claim_id, error))?;
+                claims.push(item);
             }
             Ok(claims)
         });
@@ -343,49 +347,20 @@ fn subtask_work_candidates_tx(
           AND m.state NOT IN (?4, ?5)
           AND s.routing_key = ?6
     "#;
-    let dependency_clause = r#"
+    let dependency_clause = format!(
+        r#"
           AND NOT EXISTS (
               SELECT 1
               FROM subtask_dependencies d
               JOIN subtasks dep ON dep.subtask_id = d.depends_on_subtask_id
               WHERE d.subtask_id = s.subtask_id
-                AND NOT (
-                    (dep.kind = 'review' AND dep.state = 'decided')
-                    OR (dep.completion_policy = 'canonical_apply' AND dep.state = 'applied')
-                    OR (
-                        dep.completion_policy IN ('direct', 'reviewed')
-                        AND dep.state = 'completed'
-                    )
-                )
-                AND NOT EXISTS (
-                    WITH RECURSIVE followup_chain(followup_subtask_id) AS (
-                        SELECT f.followup_subtask_id
-                        FROM review_followup_subtasks f
-                        WHERE f.source_subtask_id = dep.subtask_id
-                        UNION
-                        SELECT f.followup_subtask_id
-                        FROM review_followup_subtasks f
-                        JOIN followup_chain chain
-                          ON f.source_subtask_id = chain.followup_subtask_id
-                    )
-                    SELECT 1
-                    FROM followup_chain chain
-                    JOIN subtasks followup
-                      ON followup.subtask_id = chain.followup_subtask_id
-                    WHERE (followup.kind = 'review' AND followup.state = 'decided')
-                       OR (
-                           followup.completion_policy = 'canonical_apply'
-                           AND followup.state = 'applied'
-                       )
-                       OR (
-                           followup.completion_policy IN ('direct', 'reviewed')
-                           AND followup.state = 'completed'
-                       )
-                )
+                AND NOT ({})
           )
         ORDER BY effective_priority ASC, s.priority ASC, s.created_at ASC
         LIMIT ?7
-    "#;
+    "#,
+        crate::store::DEPENDENCY_SATISFIED_SQL
+    );
     let scoped_clause = " AND s.meta_task_id = ?8\n";
     let sql = if meta_task_id.is_some() {
         format!("{base_select}{scoped_clause}{dependency_clause}")
@@ -401,7 +376,7 @@ fn subtask_work_candidates_tx(
             meta_task_state_name(crate::model::MetaTaskState::Completed),
             meta_task_state_name(crate::model::MetaTaskState::Cancelled),
             routing_key.as_str(),
-            limit as i64,
+            crate::store::limit_as_i64("subtask_candidates.limit", limit)?,
             meta_task_id,
         ])?
     } else {
@@ -412,7 +387,7 @@ fn subtask_work_candidates_tx(
             meta_task_state_name(crate::model::MetaTaskState::Completed),
             meta_task_state_name(crate::model::MetaTaskState::Cancelled),
             routing_key.as_str(),
-            limit as i64,
+            crate::store::limit_as_i64("subtask_candidates.limit", limit)?,
         ])?
     };
     let mut candidates = Vec::new();
@@ -459,7 +434,7 @@ fn subtask_review_candidates_tx(
             meta_task_state_name(crate::model::MetaTaskState::Completed),
             meta_task_state_name(crate::model::MetaTaskState::Cancelled),
             routing_key.as_str(),
-            limit as i64,
+            crate::store::limit_as_i64("subtask_candidates.limit", limit)?,
             meta_task_id,
         ])?
     } else {
@@ -469,7 +444,7 @@ fn subtask_review_candidates_tx(
             meta_task_state_name(crate::model::MetaTaskState::Completed),
             meta_task_state_name(crate::model::MetaTaskState::Cancelled),
             routing_key.as_str(),
-            limit as i64,
+            crate::store::limit_as_i64("subtask_candidates.limit", limit)?,
         ])?
     };
     let mut candidates = Vec::new();
@@ -532,10 +507,24 @@ fn claimable_subtask_count_tx(
     routing_key: &RoutingKey,
     meta_task_id: Option<&str>,
 ) -> Result<usize> {
+    // The dependency gate is the store's single statement of the law, rendered
+    // under the alias `dep` both count queries already join.
+    let dependency_gate = format!(
+        r#"
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM subtask_dependencies d
+                          JOIN subtasks dep ON dep.subtask_id = d.depends_on_subtask_id
+                          WHERE d.subtask_id = s.subtask_id
+                            AND NOT ({})
+                      )
+        "#,
+        crate::store::DEPENDENCY_SATISFIED_SQL
+    );
     let count = match kind {
         SubtaskKind::Work => {
             if let Some(meta_task_id) = meta_task_id {
-                tx.query_row(
+                let sql = format!(
                     r#"
                     SELECT COUNT(*)
                     FROM subtasks s
@@ -545,46 +534,11 @@ fn claimable_subtask_count_tx(
                       AND s.meta_task_id = ?3
                       AND m.state NOT IN (?4, ?5)
                       AND s.routing_key = ?6
-                      AND NOT EXISTS (
-                          SELECT 1
-                          FROM subtask_dependencies d
-                          JOIN subtasks dep ON dep.subtask_id = d.depends_on_subtask_id
-                          WHERE d.subtask_id = s.subtask_id
-                            AND NOT (
-                                (dep.kind = 'review' AND dep.state = 'decided')
-                                OR (dep.completion_policy = 'canonical_apply' AND dep.state = 'applied')
-                                OR (
-                                    dep.completion_policy IN ('direct', 'reviewed')
-                                    AND dep.state = 'completed'
-                                )
-                            )
-                            AND NOT EXISTS (
-                                WITH RECURSIVE followup_chain(followup_subtask_id) AS (
-                                    SELECT f.followup_subtask_id
-                                    FROM review_followup_subtasks f
-                                    WHERE f.source_subtask_id = dep.subtask_id
-                                    UNION
-                                    SELECT f.followup_subtask_id
-                                    FROM review_followup_subtasks f
-                                    JOIN followup_chain chain
-                                      ON f.source_subtask_id = chain.followup_subtask_id
-                                )
-                                SELECT 1
-                                FROM followup_chain chain
-                                JOIN subtasks followup
-                                  ON followup.subtask_id = chain.followup_subtask_id
-                                WHERE (followup.kind = 'review' AND followup.state = 'decided')
-                                   OR (
-                                       followup.completion_policy = 'canonical_apply'
-                                       AND followup.state = 'applied'
-                                   )
-                                   OR (
-                                       followup.completion_policy IN ('direct', 'reviewed')
-                                       AND followup.state = 'completed'
-                                   )
-                            )
-                      )
-                    "#,
+                      {dependency_gate}
+                    "#
+                );
+                tx.query_row(
+                    &sql,
                     params![
                         subtask_kind_name(kind),
                         subtask_state_name(SubtaskState::Available),
@@ -596,7 +550,7 @@ fn claimable_subtask_count_tx(
                     |row| row.get::<_, i64>(0),
                 )?
             } else {
-                tx.query_row(
+                let sql = format!(
                     r#"
                     SELECT COUNT(*)
                     FROM subtasks s
@@ -605,46 +559,11 @@ fn claimable_subtask_count_tx(
                       AND s.state = ?2
                       AND m.state NOT IN (?3, ?4)
                       AND s.routing_key = ?5
-                      AND NOT EXISTS (
-                          SELECT 1
-                          FROM subtask_dependencies d
-                          JOIN subtasks dep ON dep.subtask_id = d.depends_on_subtask_id
-                          WHERE d.subtask_id = s.subtask_id
-                            AND NOT (
-                                (dep.kind = 'review' AND dep.state = 'decided')
-                                OR (dep.completion_policy = 'canonical_apply' AND dep.state = 'applied')
-                                OR (
-                                    dep.completion_policy IN ('direct', 'reviewed')
-                                    AND dep.state = 'completed'
-                                )
-                            )
-                            AND NOT EXISTS (
-                                WITH RECURSIVE followup_chain(followup_subtask_id) AS (
-                                    SELECT f.followup_subtask_id
-                                    FROM review_followup_subtasks f
-                                    WHERE f.source_subtask_id = dep.subtask_id
-                                    UNION
-                                    SELECT f.followup_subtask_id
-                                    FROM review_followup_subtasks f
-                                    JOIN followup_chain chain
-                                      ON f.source_subtask_id = chain.followup_subtask_id
-                                )
-                                SELECT 1
-                                FROM followup_chain chain
-                                JOIN subtasks followup
-                                  ON followup.subtask_id = chain.followup_subtask_id
-                                WHERE (followup.kind = 'review' AND followup.state = 'decided')
-                                   OR (
-                                       followup.completion_policy = 'canonical_apply'
-                                       AND followup.state = 'applied'
-                                   )
-                                   OR (
-                                       followup.completion_policy IN ('direct', 'reviewed')
-                                       AND followup.state = 'completed'
-                                   )
-                            )
-                      )
-                    "#,
+                      {dependency_gate}
+                    "#
+                );
+                tx.query_row(
+                    &sql,
                     params![
                         subtask_kind_name(kind),
                         subtask_state_name(SubtaskState::Available),
@@ -727,7 +646,7 @@ fn stuck_subtask_from_joined_row(row: &Row<'_>, now: i64) -> Result<StuckSubtask
         row.get(14)?,
     )?;
     let expects_claim = subtask.current_claim_id().is_some();
-    let idle_for_ms = (now - subtask.updated_at().get()).max(0);
+    let idle_for_ms = now.saturating_sub(subtask.updated_at().get()).max(0);
     let claim_id = row.get::<_, Option<crate::model::ClaimId>>(15)?;
     let claim = claim_id
         .map(|claim_id| {
@@ -816,7 +735,7 @@ fn expiring_claim_from_joined_row(row: &Row<'_>, lease_now: i64) -> Result<Expir
         row.get(32)?,
     )
     .map_err(|reason| CoveyError::InvalidObservabilityRow { reason })?;
-    let expires_in_ms = (claim.lease_deadline.get() - lease_now).max(0);
+    let expires_in_ms = claim.lease_deadline.get().saturating_sub(lease_now).max(0);
     ExpiringClaim::new(
         claim,
         SubtaskView::try_from(subtask)?,
@@ -832,6 +751,17 @@ where
     T::Err: std::fmt::Display,
 {
     T::from_str(&raw).map_err(to_sql_err)
+}
+
+/// Wraps an unreadable observability row so the failure names the row it came from.
+fn observability_row_error(label: &str, row_id: &str, error: CoveyError) -> CoveyError {
+    let reason = match error {
+        CoveyError::InvalidObservabilityRow { reason } => reason,
+        other => other.to_string(),
+    };
+    CoveyError::InvalidObservabilityRow {
+        reason: format!("{label} {row_id}: {reason}"),
+    }
 }
 
 fn to_sql_err(error: impl ToString) -> rusqlite::Error {

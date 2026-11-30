@@ -6,7 +6,8 @@ use crate::{
         ArtifactDigest, Claim, ClaimState, ConflictResolutionState, CoveyTypeValidationError,
         FenceSeq, MetaTaskState, ObjectType, ReadyQueueState, ReservationState, ReviewState,
         RuntimeAttestation, Session, SessionRole, SessionState, SessionToken, StateValue,
-        SubtaskId, SubtaskKind, SubtaskState, claim_state_name, review_state_name,
+        SubtaskId, SubtaskKind, SubtaskState, claim_state_name, reservation_state_name,
+        review_state_name,
     },
     queries::{
         load_artifact_tx, load_claim_tx, load_meta_task_tx, load_runtime_attestation_tx,
@@ -394,6 +395,78 @@ pub(crate) fn clear_session_active_subtask(
     Ok(())
 }
 
+/// Detaches everything a settled, rejected, or released subtask still holds.
+///
+/// Releases the subtask's active reservations and resolves the overlaps they
+/// raised, and resets an in-progress review round it began — both belong to the
+/// subtask, not to its claim, so they are released even when the claim has
+/// already expired. Then, when the subtask still points at a claim, that claim
+/// is closed if it is `held` and its owner's active-subtask pointer is cleared.
+///
+/// It does not write `subtasks`: the caller clears `current_claim_id` in the
+/// same statement that changes the state, which is what keeps the
+/// detached-state guard in migration 042 satisfied.
+///
+/// Returns the owner session token whenever the subtask still pointed at a
+/// claim, whether or not that claim was still held.
+pub(crate) fn detach_subtask_claim_and_reservations_tx(
+    tx: &Transaction<'_>,
+    subtask_id: &str,
+    claim_outcome: ClaimState,
+    now: i64,
+) -> Result<Option<String>> {
+    let subtask = load_subtask_tx(tx, subtask_id)?;
+    release_active_reservations_for_owner_tx(tx, subtask_id, now)?;
+    if subtask.kind() == SubtaskKind::Review {
+        crate::store::reset_in_progress_review_for_expired_claim(tx, subtask_id, now)?;
+    }
+    let Some(claim_id) = subtask.current_claim_id().cloned() else {
+        return Ok(None);
+    };
+    let claim = load_claim_tx(tx, claim_id.as_str())?;
+    if claim.state() == ClaimState::Held {
+        close_claim_and_detach(tx, &claim, claim_outcome, now)?;
+    }
+    clear_session_active_subtask(tx, claim.owner_session_token.as_str(), now)?;
+    Ok(Some(claim.owner_session_token.to_string()))
+}
+
+/// Releases a subtask's active reservations and resolves the overlap conflicts
+/// each one raised, so a later reservation on the same path is not reported as
+/// conflicting with a released owner.
+fn release_active_reservations_for_owner_tx(
+    tx: &Transaction<'_>,
+    owner_subtask_id: &str,
+    now: i64,
+) -> Result<()> {
+    let mut statement = tx.prepare(
+        "SELECT reservation_id FROM reservations WHERE owner_subtask_id = ?1 AND state = ?2",
+    )?;
+    let reservation_ids = statement
+        .query_map(
+            params![
+                owner_subtask_id,
+                reservation_state_name(ReservationState::Active)
+            ],
+            |row| row.get::<_, String>(0),
+        )?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    drop(statement);
+    tx.execute(
+        "UPDATE reservations SET state = ?2, updated_at = ?3 WHERE owner_subtask_id = ?1 AND state = ?4",
+        params![
+            owner_subtask_id,
+            reservation_state_name(ReservationState::Released),
+            now,
+            reservation_state_name(ReservationState::Active),
+        ],
+    )?;
+    for reservation_id in reservation_ids {
+        crate::overlap::resolve_reservation_overlap_conflicts(tx, &reservation_id, now)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_idempotency_key(idempotency_key: &str) -> Result<()> {
     if idempotency_key.trim().is_empty() {
         return Err(CoveyError::InvalidIdempotencyKey {
@@ -518,12 +591,17 @@ pub(crate) fn ensure_subtask_transition(
                 | (SubtaskState::Claimed, SubtaskState::InProgress)
                 | (SubtaskState::InProgress, SubtaskState::Decided)
         ),
+        // A cleanup subtask carries no artifact, and both the table CHECK in
+        // migration 035 and the typed row refuse `completed` for any non-work
+        // kind and `applied` without an artifact digest. Its archive proof
+        // lives on the archive-status row, so the finish path ends it
+        // `abandoned` through its own assertion; this table therefore only
+        // states the hold, and allows no terminal transition that the store
+        // could not represent.
         SubtaskKind::Cleanup => matches!(
             (from, to),
             (SubtaskState::Available, SubtaskState::Claimed)
                 | (SubtaskState::Claimed, SubtaskState::InProgress)
-                | (SubtaskState::InProgress, SubtaskState::Applied)
-                | (SubtaskState::Available, SubtaskState::Applied)
         ),
     };
     ensure_transition(from, to, ObjectType::Subtask, allowed)

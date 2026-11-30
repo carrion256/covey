@@ -15,11 +15,16 @@ import time
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "scripts"))
+SCRIPTS_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPTS_DIR))
 
-from write_provider_run_id_file_from_env import provider_run_payload
-from mutai_digest import blake3_file
+try:
+    from mutai_digest import blake3_file
+except ModuleNotFoundError as error:
+    raise SystemExit(
+        f"{SCRIPTS_DIR / 'mutai_digest.py'} is missing; run this script from a "
+        "Covey checkout"
+    ) from error
 
 
 COVEY_BIN = "covey"
@@ -27,7 +32,12 @@ COVEY_BIN = "covey"
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--repo", default="/data/projects/audio-transcriptify")
+    parser.add_argument(
+        "--repo",
+        type=Path,
+        default=Path.cwd(),
+        help="Git repository the proof runs against. Defaults to the current directory.",
+    )
     parser.add_argument("--mainline-ref", default="origin/master")
     parser.add_argument("--evidence-dir")
     parser.add_argument("--subtask-id")
@@ -87,14 +97,6 @@ def main() -> int:
         ),
     )
     parser.add_argument(
-        "--provider-run-id-env",
-        action="store_true",
-        help=(
-            "Read exact provider-issued run ids from MUTAI_* provider-run "
-            "environment variables."
-        ),
-    )
-    parser.add_argument(
         "--provider-run-id-issuer",
         default="provider-contract",
         help="Issuer label for provider run ids supplied with --provider-run-id-prefix.",
@@ -108,8 +110,9 @@ def main() -> int:
         "--promoted-provider-run-ids",
         action="store_true",
         help=(
-            "Promoted proof mode: require provider-run IDs from file or env, "
-            "require a trusted issuer, and forbid local/test issuers."
+            "Promoted proof mode: require provider-run IDs from "
+            "--provider-run-id-file, require a trusted issuer, and forbid "
+            "local/test issuers."
         ),
     )
     parser.add_argument(
@@ -145,6 +148,8 @@ def main() -> int:
 
 def orchestrate(args: argparse.Namespace) -> int:
     repo = Path(args.repo).resolve()
+    if not repo.is_dir():
+        raise SystemExit(f"--repo is not a directory: {repo}")
     evidence_dir = (
         Path(args.evidence_dir).resolve()
         if args.evidence_dir
@@ -164,12 +169,10 @@ def orchestrate(args: argparse.Namespace) -> int:
     provider_sources = [
         bool(args.provider_run_id_prefix),
         provider_run_id_file is not None,
-        bool(args.provider_run_id_env),
     ]
     if sum(provider_sources) > 1:
         raise SystemExit(
-            "--provider-run-id-prefix, --provider-run-id-file, and "
-            "--provider-run-id-env are mutually exclusive"
+            "--provider-run-id-prefix and --provider-run-id-file are mutually exclusive"
         )
     if args.require_signed_provider_run_ids and provider_run_id_file is None:
         raise SystemExit("--require-signed-provider-run-ids requires --provider-run-id-file")
@@ -198,20 +201,12 @@ def orchestrate(args: argparse.Namespace) -> int:
         )
     if mission_packet_file is not None and not mission_packet_file.is_file():
         raise SystemExit(f"mission packet file is missing: {mission_packet_file}")
-    if args.provider_run_id_env:
-        try:
-            provider_run_id_input = provider_run_payload(dict(os.environ))
-        except ValueError as error:
-            raise SystemExit(str(error)) from error
     trusted_provider_run_id_issuers = list(args.trusted_provider_run_id_issuer)
     forbidden_provider_run_id_issuers = list(args.forbidden_provider_run_id_issuer)
     require_provider_run_ids = args.require_provider_run_ids
     if args.promoted_provider_run_ids:
         if provider_run_id_input is None:
-            raise SystemExit(
-                "--promoted-provider-run-ids requires --provider-run-id-file "
-                "or --provider-run-id-env"
-            )
+            raise SystemExit("--promoted-provider-run-ids requires --provider-run-id-file")
         require_provider_run_ids = True
         forbidden_provider_run_id_issuers.extend(
             ["mutai-local-proof-runner", "codex-env"]
@@ -848,6 +843,8 @@ def closer_actor(db: Path, state: dict[str, Any]) -> dict[str, Any]:
         "apply-gate-output.json",
         "--require-observed-process-ids",
         "--require-host-signed-runtime-claims",
+        "--trusted-host-public-key-file",
+        state["host_runtime_claim_public_key"],
         "--output",
         str(output),
     ]

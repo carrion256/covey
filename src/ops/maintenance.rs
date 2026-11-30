@@ -59,10 +59,22 @@ fn reservation_state_name(state: ReservationState) -> &'static str {
 impl Covey {
     /// Marks sessions stale when their heartbeat age exceeds the provided threshold.
     pub fn reap_stale_sessions(&self, stale_threshold_ms: i64) -> Result<ReapResult> {
+        if stale_threshold_ms < 0 {
+            return Err(CoveyTypeValidationError::new(
+                "stale_threshold_ms",
+                "must be non-negative",
+            )
+            .into());
+        }
         let started_at = Instant::now();
         let result = self.with_write_tx(|tx, now| {
             let lease_now = advance_lease_clock(tx, now)?;
-            let stale_before = lease_now - stale_threshold_ms;
+            let stale_before = lease_now.checked_sub(stale_threshold_ms).ok_or_else(|| {
+                CoveyTypeValidationError::new(
+                    "stale_threshold_ms",
+                    "must not exceed the lease clock",
+                )
+            })?;
             let stale_sessions = tx.execute(
                 "UPDATE sessions SET state = ?1, updated_at = ?2 WHERE state = ?3 AND last_heartbeat_tick <= ?4",
                 params![
@@ -201,8 +213,10 @@ impl Covey {
     /// cut back by age. The age is measured back from the earlier of store
     /// time and the wall clock: store time runs ahead of the wall clock after
     /// the clock was set forward and corrected, and a row written just before
-    /// that jump must not count as old. The pass records itself as one
-    /// `store_pruned` event, which is newer than the cutoff and so survives it.
+    /// that jump must not count as old. A pass that removed at least one row
+    /// records itself as one `store_pruned` event, which is newer than the
+    /// cutoff and so survives it; a pass that found nothing old enough
+    /// records nothing.
     pub fn prune_store(&self, older_than_ms: i64, prune_events: bool) -> Result<PruneResult> {
         if older_than_ms <= 0 {
             return Err(CoveyTypeValidationError::new("older_than_ms", "must be positive").into());
@@ -224,14 +238,16 @@ impl Covey {
                 0
             };
             let result = PruneResult::new(older_than_ms, idempotency_rows, event_rows);
-            append_system_event(
-                tx,
-                EventType::StorePruned,
-                ObjectType::Store,
-                "store",
-                &result,
-                now,
-            )?;
+            if idempotency_rows > 0 || event_rows > 0 {
+                append_system_event(
+                    tx,
+                    EventType::StorePruned,
+                    ObjectType::Store,
+                    "store",
+                    &result,
+                    now,
+                )?;
+            }
             Ok(result)
         });
         self.log_operation("prune_store", "system", started_at, &result, |_| {
@@ -245,9 +261,9 @@ impl Covey {
     /// The backup is a consistent snapshot produced without writing to the
     /// source database; the destination must not exist yet.
     pub fn backup_database(&self, output_path: &Path) -> Result<()> {
-        let escaped = output_path.display().to_string().replace('\'', "''");
+        let destination = output_path.display().to_string();
         self.with_read_conn(|conn| {
-            conn.execute_batch(&format!("VACUUM INTO '{escaped}'"))?;
+            conn.execute("VACUUM INTO ?1", params![destination])?;
             Ok(())
         })
     }

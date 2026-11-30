@@ -42,11 +42,26 @@ impl ReservationExecutor for Transaction<'_> {
     }
 }
 
+/// Finds active reservations overlapping `candidate` at the persisted lease
+/// tick.
+///
+/// Callers that hold a clock must use [`find_overlapping_reservations_conn_at`]:
+/// the tick only advances on writes, so on its own it reports a reservation
+/// whose deadline already passed as active.
+#[cfg(test)]
 pub(crate) fn find_overlapping_reservations_conn(
     conn: &Connection,
     candidate: &OverlapCandidate,
 ) -> Result<Vec<Reservation>> {
-    find_overlapping_reservations(conn, candidate)
+    find_overlapping_reservations_at(conn, candidate, 0)
+}
+
+pub(crate) fn find_overlapping_reservations_conn_at(
+    conn: &Connection,
+    candidate: &OverlapCandidate,
+    lease_now_floor: i64,
+) -> Result<Vec<Reservation>> {
+    find_overlapping_reservations_at(conn, candidate, lease_now_floor)
 }
 
 pub(crate) fn normalize_scope_key(scope_class: ScopeClass, raw: &str) -> Result<String> {
@@ -84,23 +99,35 @@ pub(crate) fn find_overlapping_reservations_tx(
     tx: &Transaction<'_>,
     candidate: &OverlapCandidate,
 ) -> Result<Vec<Reservation>> {
-    find_overlapping_reservations(tx, candidate)
+    find_overlapping_reservations_at(tx, candidate, 0)
 }
 
-fn find_overlapping_reservations<E: ReservationExecutor>(
+/// Finds active reservations overlapping `candidate`, reading no earlier than
+/// `lease_now_floor`.
+///
+/// Write paths pass `0`: the transaction already ratcheted the lease clock. Read
+/// paths pass the effective lease now, so an elapsed deadline is not reported as
+/// active just because no write has advanced the tick since.
+fn find_overlapping_reservations_at<E: ReservationExecutor>(
     exec: &E,
     candidate: &OverlapCandidate,
+    lease_now_floor: i64,
 ) -> Result<Vec<Reservation>> {
+    let lease_now = current_lease_tick(exec)?.max(lease_now_floor);
     if candidate.scope_class() == ScopeClass::RepoGlobal {
-        return load_active_reservations(exec);
+        return load_active_reservations(exec, lease_now);
     }
     let reservation_ids = match candidate.scope_class() {
         ScopeClass::RepoGlobal => unreachable!("repo-global overlap candidates return above"),
-        ScopeClass::ExactPath => query_overlap_ids_for_exact(exec, candidate.scope_key())?,
-        ScopeClass::Subtree => query_overlap_ids_for_subtree(exec, candidate.scope_key())?,
+        ScopeClass::ExactPath => {
+            query_overlap_ids_for_exact(exec, lease_now, candidate.scope_key())?
+        }
+        ScopeClass::Subtree => {
+            query_overlap_ids_for_subtree(exec, lease_now, candidate.scope_key())?
+        }
         ScopeClass::GeneratedSet => {
             let generated_members = candidate.generated_member_strs().collect::<Vec<_>>();
-            query_overlap_ids_for_generated(exec, &generated_members)?
+            query_overlap_ids_for_generated(exec, lease_now, &generated_members)?
         }
     };
     load_reservations_by_ids(exec, &reservation_ids)
@@ -203,38 +230,29 @@ pub(crate) fn record_reservation_overlap_conflicts(
     Ok(())
 }
 
+/// Marks the reservation-overlap conflicts of `reservation_id` resolved.
+///
+/// `detected_at` is the detection instant and is never rewritten here; the
+/// update is bounded to conflicts detected at or before `now`.
 pub(crate) fn resolve_reservation_overlap_conflicts(
     tx: &Transaction<'_>,
     reservation_id: &str,
     now: i64,
 ) -> Result<()> {
     let resolved = conflict_resolution_state_name(ConflictResolutionState::Resolved);
-    tx.execute(
-        r#"
-        UPDATE conflicts
-        SET resolution_state = ?1,
-            detected_at = ?2
-        WHERE conflict_kind = 'reservation_overlap'
-          AND resolution_state != 'resolved'
-          AND json_extract(payload_json, '$.reservation_id') = ?3
-        "#,
-        params![resolved, now, reservation_id],
-    )?;
-    tx.execute(
-        r#"
-        UPDATE conflicts
-        SET resolution_state = ?1,
-            detected_at = ?2
-        WHERE conflict_kind = 'reservation_overlap'
-          AND resolution_state != 'resolved'
-          AND json_extract(payload_json, '$.overlapping_reservation_id') = ?3
-        "#,
-        params![
-            conflict_resolution_state_name(ConflictResolutionState::Resolved),
-            now,
-            reservation_id
-        ],
-    )?;
+    for subject in ["$.reservation_id", "$.overlapping_reservation_id"] {
+        let sql = format!(
+            r#"
+            UPDATE conflicts
+            SET resolution_state = ?1
+            WHERE conflict_kind = 'reservation_overlap'
+              AND resolution_state != 'resolved'
+              AND detected_at <= ?2
+              AND json_extract(payload_json, '{subject}') = ?3
+            "#
+        );
+        tx.execute(&sql, params![resolved, now, reservation_id])?;
+    }
     Ok(())
 }
 
@@ -248,9 +266,9 @@ fn ordered_pair<'a>(left: &'a str, right: &'a str) -> (&'a str, &'a str) {
 
 fn query_overlap_ids_for_exact<E: ReservationExecutor>(
     exec: &E,
+    lease_now: i64,
     path: &str,
 ) -> Result<Vec<String>> {
-    let lease_now = current_lease_tick(exec)?;
     let mut ids = Vec::new();
     ids.extend(query_repo_global_ids_at(exec, lease_now)?);
     ids.extend(query_exact_path_ids_at(exec, lease_now, path)?);
@@ -326,9 +344,9 @@ fn query_generated_member_ids_at<E: ReservationExecutor>(
 
 fn query_overlap_ids_for_subtree<E: ReservationExecutor>(
     exec: &E,
+    lease_now: i64,
     subtree: &str,
 ) -> Result<Vec<String>> {
-    let lease_now = current_lease_tick(exec)?;
     let mut ids = Vec::new();
     ids.extend(query_repo_global_ids_at(exec, lease_now)?);
     ids.extend(query_exact_path_ids_under_subtree_at(
@@ -440,9 +458,9 @@ fn query_generated_member_ids_in_descendant_range_at<E: ReservationExecutor>(
 
 fn query_overlap_ids_for_generated<E: ReservationExecutor>(
     exec: &E,
+    lease_now: i64,
     members: &[&str],
 ) -> Result<Vec<String>> {
-    let lease_now = current_lease_tick(exec)?;
     let mut ids = Vec::new();
     ids.extend(query_repo_global_ids_at(exec, lease_now)?);
     ids.extend(query_exact_path_ids_for_members_at(
@@ -595,8 +613,10 @@ fn current_lease_tick<E: ReservationExecutor>(exec: &E) -> Result<i64> {
     Ok(value)
 }
 
-fn load_active_reservations<E: ReservationExecutor>(exec: &E) -> Result<Vec<Reservation>> {
-    let lease_now = current_lease_tick(exec)?;
+fn load_active_reservations<E: ReservationExecutor>(
+    exec: &E,
+    lease_now: i64,
+) -> Result<Vec<Reservation>> {
     let mut stmt = exec.prepare(
         r#"
         SELECT r.reservation_id, r.owner_subtask_id, r.scope_class, r.scope_key,
@@ -654,30 +674,33 @@ fn load_reservations_by_ids<E: ReservationExecutor>(
         return Ok(reservations);
     }
 
-    let sql = format!(
-        r#"
-        SELECT r.reservation_id, r.owner_subtask_id, r.scope_class, r.scope_key,
-               CASE
-                   WHEN r.scope_class = 'generated_set' THEN COALESCE((
-                       SELECT json_group_array(member_path)
-                       FROM reservation_generated_members gm
-                       WHERE gm.reservation_id = r.reservation_id
-                   ), '[]')
-                   ELSE '[]'
-               END,
-               r.lease_deadline, r.state, r.created_at, r.updated_at
-        FROM reservations r
-        WHERE r.reservation_id IN ({})
-        ORDER BY r.created_at ASC
-        "#,
-        sql_placeholders(reservation_ids.len())
-    );
-    let mut stmt = exec.prepare(&sql)?;
-    let rows = stmt.query_map(params_from_iter(reservation_ids.iter()), map_reservation)?;
-    let mut reservations = Vec::new();
-    for row in rows {
-        reservations.push(row?);
+    // Callers hand these in sorted and unique, so every chunk holds distinct rows.
+    let mut reservations = Vec::with_capacity(reservation_ids.len());
+    for chunk in reservation_ids.chunks(SQL_IN_CHUNK_SIZE) {
+        let sql = format!(
+            r#"
+            SELECT r.reservation_id, r.owner_subtask_id, r.scope_class, r.scope_key,
+                   CASE
+                       WHEN r.scope_class = 'generated_set' THEN COALESCE((
+                           SELECT json_group_array(member_path)
+                           FROM reservation_generated_members gm
+                           WHERE gm.reservation_id = r.reservation_id
+                       ), '[]')
+                       ELSE '[]'
+                   END,
+                   r.lease_deadline, r.state, r.created_at, r.updated_at
+            FROM reservations r
+            WHERE r.reservation_id IN ({})
+            "#,
+            sql_placeholders(chunk.len())
+        );
+        let mut stmt = exec.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(chunk.iter()), map_reservation)?;
+        for row in rows {
+            reservations.push(row?);
+        }
     }
+    reservations.sort_by_key(Reservation::created_at);
     Ok(reservations)
 }
 

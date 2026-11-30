@@ -100,8 +100,9 @@ pub(super) fn dispatch_subtask(
             Ok(Rendered::summary(&claim, claim_summary(&claim, args.start)))
         }
         SubtaskCommand::Start(args) => {
+            let need = holding_claim(store, actor, &args.claim_id)?;
             store.start_subtask(StartSubtaskReq::try_from_raw_parts(
-                actor.session_token(store, args.session, HOLDING_WORK)?,
+                actor.session_token(store, args.session, need)?,
                 args.claim_id.clone(),
                 args.fence_seq,
                 args.idempotency_key.unwrap_or_else(|| {
@@ -171,8 +172,9 @@ pub(super) fn dispatch_subtask(
             ))
         }
         SubtaskCommand::Abandon(args) => {
+            let need = holding_claim(store, actor, &args.claim_id)?;
             store.abandon_subtask(AbandonSubtaskReq::try_from_raw_parts(
-                actor.session_token(store, args.session, HOLDING_WORK)?,
+                actor.session_token(store, args.session, need)?,
                 args.claim_id.clone(),
                 args.fence_seq,
                 args.idempotency_key.unwrap_or_else(|| {
@@ -247,6 +249,53 @@ const fn claiming_role(kind: SubtaskKind) -> SessionRole {
     }
 }
 
+/// The session a claim-fenced command continues. With `--as` and no
+/// `--as-role`, the kind of the claimed subtask decides the role, so a review
+/// claim starts, renews, and releases as the reviewer session that holds it.
+/// `--as-role` and `--session-token` still decide the session on their own.
+fn holding_claim(store: &Covey, actor: &Actor, claim_id: &str) -> covey::Result<SessionNeed> {
+    if !actor.uses_command_role() {
+        return Ok(HOLDING_WORK);
+    }
+    let Some(principal) = actor.principal.as_deref() else {
+        return Ok(HOLDING_WORK);
+    };
+    Ok(SessionNeed::Existing(
+        held_claim_kind(store, principal, claim_id)?.map_or(SessionRole::Executor, claiming_role),
+    ))
+}
+
+/// The kind of the subtask whose held claim `claim_id` is. A claim is the
+/// active claim of the subtask the owning session carries, so the principal's
+/// own sessions name the kind; a claim of another principal names none.
+fn held_claim_kind(
+    store: &Covey,
+    principal: &str,
+    claim_id: &str,
+) -> covey::Result<Option<SubtaskKind>> {
+    for role in [
+        SessionRole::Executor,
+        SessionRole::Reviewer,
+        SessionRole::Orchestrator,
+        SessionRole::ApplyGate,
+    ] {
+        let Some(session) = store.active_session_for_principal(principal, role)? else {
+            continue;
+        };
+        let status = store.session_status(session.session_token.as_str())?;
+        let Some(subtask) = status.active_subtask() else {
+            continue;
+        };
+        let holds_claim = subtask
+            .active_claim_id()
+            .is_some_and(|held| held.as_str() == claim_id);
+        if holds_claim {
+            return Ok(Some(subtask.kind()));
+        }
+    }
+    Ok(None)
+}
+
 /// The human line of a claim ack; `started` says the subtask is in progress.
 fn claim_summary(claim: &covey::ClaimResult, started: bool) -> String {
     format!(
@@ -265,8 +314,9 @@ pub(super) fn dispatch_claim(
 ) -> covey::Result<Rendered> {
     match command {
         ClaimCommand::Renew(args) => {
+            let need = holding_claim(store, actor, &args.claim_id)?;
             let claim = store.renew_claim(RenewClaimReq::try_from_raw_parts(
-                actor.session_token(store, args.session, HOLDING_WORK)?,
+                actor.session_token(store, args.session, need)?,
                 args.claim_id,
                 args.fence_seq,
                 args.extend_by_ms,
@@ -282,8 +332,9 @@ pub(super) fn dispatch_claim(
             ))
         }
         ClaimCommand::Release(args) => {
+            let need = holding_claim(store, actor, &args.claim_id)?;
             store.release_claim(ReleaseClaimReq::try_from_raw_parts(
-                actor.session_token(store, args.session, HOLDING_WORK)?,
+                actor.session_token(store, args.session, need)?,
                 args.claim_id.clone(),
                 args.fence_seq,
                 args.idempotency_key.unwrap_or_else(|| {

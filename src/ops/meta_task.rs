@@ -1,5 +1,3 @@
-#![cfg_attr(coverage_nightly, coverage(off))]
-
 use std::time::Instant;
 
 use rusqlite::Transaction;
@@ -15,10 +13,11 @@ use crate::{
         LinkMetaTaskSourceReq, MetaTask, MetaTaskAnnotationChange, MetaTaskAnnotationValue,
         MetaTaskClosure, MetaTaskHandle, MetaTaskId, MetaTaskListQuery, MetaTaskSourceLinkDraft,
         MetaTaskSourceLinkProvenance, MetaTaskState, MetaTaskStatus, MetaTaskSubmission,
-        MetaTaskSummary, MetaTaskTitle, MetaTaskUrgency, ObjectType, ReadyQueueState, SessionRole,
-        SubmitMetaTaskReq, SubmittedSubtask, SubtaskId, SubtaskPriority, SubtaskState, TimestampMs,
-        UpdateMetaTaskReq, claim_state_name, meta_task_annotation_key_name, meta_task_closure_name,
-        meta_task_state_name, meta_task_urgency_name, ready_queue_state_name, subtask_state_name,
+        MetaTaskSummary, MetaTaskTitle, MetaTaskUrgency, ObjectType, ReadyQueueState, ReviewState,
+        SessionRole, SubmitMetaTaskReq, SubmittedSubtask, SubtaskId, SubtaskPriority, SubtaskState,
+        TimestampMs, UpdateMetaTaskReq, claim_state_name, meta_task_annotation_key_name,
+        meta_task_closure_name, meta_task_state_name, meta_task_urgency_name,
+        ready_queue_state_name, review_state_name, subtask_state_name,
     },
     ops::workflow::create_work_subtask_tx,
     queries::{
@@ -29,7 +28,8 @@ use crate::{
     },
     store::{append_session_event, load_claims_for_meta_task},
     validators::{
-        MAX_OBJECT_ID_LEN, MAX_PROMPT_LEN, ensure_length, ensure_transition, require_role,
+        MAX_OBJECT_ID_LEN, MAX_PROMPT_LEN, detach_subtask_claim_and_reservations_tx, ensure_length,
+        ensure_transition, require_role,
     },
 };
 
@@ -44,7 +44,9 @@ const DEFAULT_SUBTASK_PRIORITY: i64 = 100;
 ///
 /// A submission without subtasks stores the bare meta-task id, which is also
 /// the shape of every record written before subtasks could be filed with the
-/// task, so those records still replay.
+/// task, so those records still replay. A dedupe hit stores the task it
+/// resolved to and that task's state, so a retry replays the hit instead of
+/// resolving the key again or filing anything.
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 enum StoredSubmission {
@@ -52,6 +54,10 @@ enum StoredSubmission {
     WithSubtasks {
         meta_task_id: String,
         subtasks: Vec<SubmittedSubtask>,
+    },
+    Deduplicated {
+        meta_task_id: String,
+        state: MetaTaskState,
     },
 }
 
@@ -64,16 +70,6 @@ impl StoredSubmission {
                 meta_task_id,
                 subtasks,
             }
-        }
-    }
-
-    fn into_parts(self) -> (String, Vec<SubmittedSubtask>) {
-        match self {
-            Self::MetaTaskId(meta_task_id) => (meta_task_id, Vec::new()),
-            Self::WithSubtasks {
-                meta_task_id,
-                subtasks,
-            } => (meta_task_id, subtasks),
         }
     }
 }
@@ -90,50 +86,78 @@ impl Covey {
     ///
     /// A request that names subtask titles files one work subtask per title in
     /// the same transaction, after the `meta_task_submitted` event, and the
-    /// task is `active` when the call returns. A dedupe hit files nothing.
+    /// task is `active` when the call returns. A dedupe hit files no task and
+    /// no event, but records its response under the request's idempotency key,
+    /// so a retry replays the hit instead of resolving the key a second time.
     pub fn submit_meta_task_reporting(&self, req: SubmitMetaTaskReq) -> Result<MetaTaskSubmission> {
         let started_at = Instant::now();
         let result = self.with_write_tx(|tx, now| {
             let session =
                 require_role(tx, req.session_token.as_str(), &[SessionRole::Orchestrator])?;
-            // A dedupe key resolves to the principal's open task under that key
-            // first and writes nothing at all: no task, no event, and no
-            // idempotency row.
-            if let Some(dedupe_key) = req.dedupe_key.as_ref()
-                && let Some((existing, state)) = load_meta_task_dedupe_tx(
+            let created_at = TimestampMs::parse(now)?;
+            // The fingerprint has to cover whatever resolves the request, and a
+            // submission that files subtasks resolves each of them through the
+            // opened workflow profile, exactly as `create_work_subtask` folds the
+            // resolved policies into its own hash. A submission with no subtasks
+            // keeps hashing the bare request, so every record written before a
+            // submission could file subtasks still replays.
+            let stored = if req.subtask_titles.is_empty() {
+                self.submit_meta_task_hashed(
                     tx,
+                    &req,
                     session.agent_principal_id.as_str(),
-                    dedupe_key.as_str(),
+                    &req,
+                    created_at,
+                    now,
                 )?
-            {
-                return Ok(MetaTaskSubmission {
-                    meta_task_id: existing.to_string(),
-                    deduplicated: true,
+            } else {
+                let resolved = (&req, &self.workflow);
+                self.submit_meta_task_hashed(
+                    tx,
+                    &req,
+                    session.agent_principal_id.as_str(),
+                    &resolved,
+                    created_at,
+                    now,
+                )?
+            };
+            match stored {
+                StoredSubmission::Deduplicated {
+                    meta_task_id,
                     state,
+                } => {
+                    // The stored state is what the hit answered; report the
+                    // task's state now, as the other arms do, but keep the
+                    // stored one when the row is gone so a replay never fails a
+                    // request that already succeeded.
+                    let state = match load_meta_task_tx(tx, meta_task_id.as_str()) {
+                        Ok(meta_task) => meta_task.state(),
+                        Err(CoveyError::MetaTaskNotFound) => state,
+                        Err(other) => return Err(other),
+                    };
+                    Ok(MetaTaskSubmission {
+                        meta_task_id,
+                        deduplicated: true,
+                        state,
+                        subtasks: Vec::new(),
+                    })
+                }
+                StoredSubmission::MetaTaskId(meta_task_id) => Ok(MetaTaskSubmission {
+                    state: load_meta_task_tx(tx, meta_task_id.as_str())?.state(),
+                    meta_task_id,
+                    deduplicated: false,
                     subtasks: Vec::new(),
-                });
+                }),
+                StoredSubmission::WithSubtasks {
+                    meta_task_id,
+                    subtasks,
+                } => Ok(MetaTaskSubmission {
+                    state: load_meta_task_tx(tx, meta_task_id.as_str())?.state(),
+                    meta_task_id,
+                    deduplicated: false,
+                    subtasks,
+                }),
             }
-            let (meta_task_id, subtasks) = crate::store::with_idempotent_mutation(
-                tx,
-                req.session_token.as_str(),
-                "submit_meta_task",
-                &req.idempotency_key,
-                &req,
-                TimestampMs::parse(now)?,
-                || {
-                    let meta_task_id = submit_meta_task_with_tracking_tx(tx, &req, now)?;
-                    let subtasks = self.submit_subtasks_tx(tx, &req, &meta_task_id, now)?;
-                    Ok(StoredSubmission::new(meta_task_id, subtasks))
-                },
-            )?
-            .into_parts();
-            let state = load_meta_task_tx(tx, meta_task_id.as_str())?.state();
-            Ok(MetaTaskSubmission {
-                meta_task_id,
-                deduplicated: false,
-                state,
-                subtasks,
-            })
         });
         self.log_operation(
             "submit_meta_task",
@@ -143,6 +167,69 @@ impl Covey {
             |submission| vec![format!("meta_task:{}", submission.meta_task_id)],
         );
         result
+    }
+
+    /// Runs one submission under its idempotency record, hashing `payload`.
+    ///
+    /// The caller picks the payload because the fingerprint has to cover what
+    /// resolves the request: the bare request, or the request together with the
+    /// opened workflow profile when it files subtasks.
+    fn submit_meta_task_hashed<P: Serialize>(
+        &self,
+        tx: &Transaction<'_>,
+        req: &SubmitMetaTaskReq,
+        agent_principal_id: &str,
+        payload: &P,
+        created_at: TimestampMs,
+        now: i64,
+    ) -> Result<StoredSubmission> {
+        crate::store::with_idempotent_mutation(
+            tx,
+            req.session_token.as_str(),
+            "submit_meta_task",
+            &req.idempotency_key,
+            payload,
+            created_at,
+            || self.submit_meta_task_reporting_tx(tx, req, agent_principal_id, now),
+        )
+    }
+
+    /// Files one submission, or answers the principal's open task under the
+    /// dedupe key when that task is not one this submission replaces.
+    ///
+    /// The dedupe lookup runs inside the idempotency record, so a retry under
+    /// the same key replays the first answer and a changed payload under that
+    /// key is a conflict rather than a second lookup. Naming the matched task
+    /// in `supersedes` asks for it to be replaced, so the hit is skipped and the
+    /// submission files its own task and retires the old one.
+    fn submit_meta_task_reporting_tx(
+        &self,
+        tx: &Transaction<'_>,
+        req: &SubmitMetaTaskReq,
+        agent_principal_id: &str,
+        now: i64,
+    ) -> Result<StoredSubmission> {
+        if let Some(dedupe_key) = req.dedupe_key.as_ref()
+            && let Some((existing, state)) =
+                load_meta_task_dedupe_tx(tx, agent_principal_id, dedupe_key.as_str())?
+        {
+            // Naming the matched task in `supersedes` asks for it to be
+            // replaced, so the submission files its own task and retires it
+            // instead of answering with the task it replaces.
+            let replaces_matched = req
+                .supersedes
+                .iter()
+                .any(|replaced| replaced.as_str() == existing.as_str());
+            if !replaces_matched {
+                return Ok(StoredSubmission::Deduplicated {
+                    meta_task_id: existing.to_string(),
+                    state,
+                });
+            }
+        }
+        let meta_task_id = submit_meta_task_with_tracking_tx(tx, req, now)?;
+        let subtasks = self.submit_subtasks_tx(tx, req, &meta_task_id, now)?;
+        Ok(StoredSubmission::new(meta_task_id, subtasks))
     }
 
     /// Files the work subtasks a submission asked for under its new meta task,
@@ -434,6 +521,12 @@ fn cancel_meta_task_tx(tx: &Transaction<'_>, req: &CancelMetaTaskReq, now: i64) 
 }
 
 /// Completes one meta task without tearing anything down.
+///
+/// A task that already completed refuses a second completion with the typed
+/// illegal-transition error: the stored closure is the answer it already gave,
+/// and a second `meta_task_completed` event would claim a transition that never
+/// happened. A retry of the same request replays through the caller's
+/// idempotency record and never reaches this transaction.
 fn complete_meta_task_tx(tx: &Transaction<'_>, req: &CompleteMetaTaskReq, now: i64) -> Result<()> {
     require_role(tx, req.session_token.as_str(), &[SessionRole::Orchestrator])?;
     ensure_length("meta_task_id", req.meta_task_id.as_str(), MAX_OBJECT_ID_LEN)?;
@@ -442,7 +535,10 @@ fn complete_meta_task_tx(tx: &Transaction<'_>, req: &CompleteMetaTaskReq, now: i
         meta_task.state(),
         MetaTaskState::Completed,
         ObjectType::MetaTask,
-        !matches!(meta_task.state(), MetaTaskState::Cancelled),
+        !matches!(
+            meta_task.state(),
+            MetaTaskState::Completed | MetaTaskState::Cancelled
+        ),
     )?;
     let open_subtasks = count_open_subtasks_for_meta_task_tx(tx, req.meta_task_id.as_str())?;
     if open_subtasks > 0 {
@@ -456,13 +552,14 @@ fn complete_meta_task_tx(tx: &Transaction<'_>, req: &CompleteMetaTaskReq, now: i
         r#"
         UPDATE meta_tasks
         SET state = ?2, closure = ?3, updated_at = ?4
-        WHERE meta_task_id = ?1 AND state != ?5
+        WHERE meta_task_id = ?1 AND state NOT IN (?5, ?6)
         "#,
         params![
             req.meta_task_id.as_str(),
             meta_task_state_name(MetaTaskState::Completed),
             meta_task_closure_name(closure),
             now,
+            meta_task_state_name(MetaTaskState::Completed),
             meta_task_state_name(MetaTaskState::Cancelled),
         ],
     )?;
@@ -624,8 +721,10 @@ fn column_change<T>(
 /// Retires one meta task and everything it holds.
 ///
 /// Refuses a task that already reached a terminal state, stores `closure` on
-/// the row, revokes held claims, cancels queued work, abandons open subtasks,
-/// and records the cancellation event with `event_payload`.
+/// the row, lets every subtask release what it holds (claim, session pointer,
+/// active reservations and their overlaps, and an open review round), cancels
+/// queued work, abandons open subtasks, supersedes the task's open reviews, and
+/// records the cancellation event with `event_payload`.
 fn retire_meta_task_tx<T: Serialize>(
     tx: &Transaction<'_>,
     meta_task: &MetaTask,
@@ -666,8 +765,10 @@ fn retire_meta_task_tx<T: Serialize>(
             object: ObjectType::MetaTask,
         });
     }
-    let held_claims = load_claims_for_meta_task(tx, meta_task_id)?;
-    for claim in &held_claims {
+    // A held claim whose subtask row no longer points at it is invisible to the
+    // detach below; revoke it here, as this path always has, so a retired task
+    // leaves no claim held.
+    for claim in load_claims_for_meta_task(tx, meta_task_id)? {
         tx.execute(
             "UPDATE claims SET state = ?2, updated_at = ?3 WHERE claim_id = ?1 AND state = ?4",
             params![
@@ -680,6 +781,20 @@ fn retire_meta_task_tx<T: Serialize>(
         tx.execute(
             "UPDATE sessions SET active_subtask_id = NULL, updated_at = ?3 WHERE session_token = ?1 AND active_subtask_id = ?2",
             params![claim.owner_session_token, claim.subtask_id, now],
+        )?;
+    }
+    // Every subtask then gives back what it still holds: the shared detach
+    // primitive clears the claim owner's session pointer, releases the subtask's
+    // active reservations with the overlaps they raised, and resets an
+    // in-progress review round. It skips a claim that is not `held`, so the
+    // revocation above leaves it nothing to close, and a subtask that holds
+    // nothing is a no-op.
+    for subtask in load_subtasks_for_meta_task_tx(tx, meta_task_id)? {
+        detach_subtask_claim_and_reservations_tx(
+            tx,
+            subtask.subtask_id.as_str(),
+            ClaimState::Revoked,
+            now,
         )?;
     }
     tx.execute(
@@ -722,6 +837,28 @@ fn retire_meta_task_tx<T: Serialize>(
             subtask_state_name(SubtaskState::Decided),
             subtask_state_name(SubtaskState::Abandoned),
             now,
+        ],
+    )?;
+    // A review round never outlives its task: any round still `requested` or
+    // `in_progress` on the task's subtasks is superseded, so no reviewer is
+    // asked to finish one whose task is gone. The event log has no
+    // review-supersession variant, so the state moves without an event.
+    tx.execute(
+        r#"
+        UPDATE reviews
+        SET state = ?2, updated_at = ?3
+        WHERE state IN (?4, ?5)
+          AND (
+              subtask_id IN (SELECT subtask_id FROM subtasks WHERE meta_task_id = ?1)
+              OR review_subtask_id IN (SELECT subtask_id FROM subtasks WHERE meta_task_id = ?1)
+          )
+        "#,
+        params![
+            meta_task_id,
+            review_state_name(ReviewState::Superseded),
+            now,
+            review_state_name(ReviewState::Requested),
+            review_state_name(ReviewState::InProgress),
         ],
     )?;
     append_session_event(

@@ -64,9 +64,15 @@ impl Covey {
     ///
     /// An active session of `req.agent_principal_id` in `req.role` is returned
     /// untouched, whatever instance identity it carries, and nothing is written.
-    /// Without one, a session is registered exactly as
-    /// [`Covey::register_session`] does. Sessions the principal holds in other
-    /// roles do not affect the outcome.
+    /// Otherwise one is registered — the rows [`Covey::register_session`] writes,
+    /// its heartbeat included — and reported as `registered: true`. Sessions the
+    /// principal holds in other roles do not affect the outcome.
+    ///
+    /// The lookup and the registration run in one immediate transaction under
+    /// the store's rule of one active session per principal and role, and no
+    /// idempotency record is kept or replayed here: the session returned is
+    /// `active` at the moment it is returned, so a repeated call under a key
+    /// that already registered a session cannot hand back one that has exited.
     pub fn ensure_session(&self, req: RegisterSessionReq) -> Result<SessionEnsured> {
         ensure_length(
             "agent_principal_id",
@@ -85,7 +91,7 @@ impl Covey {
                     session,
                     registered: false,
                 }),
-                None => register_session_in_tx(tx, &req, now).map(|session| SessionEnsured {
+                None => register_session_rows_in_tx(tx, &req, now).map(|session| SessionEnsured {
                     session,
                     registered: true,
                 }),
@@ -363,16 +369,71 @@ impl Covey {
     }
 }
 
-/// Registers a session, its event, and its idempotency record inside `tx`.
+/// Registers a session and appends its registration event inside `tx`.
 ///
 /// Shared by [`Covey::register_session`] and [`Covey::ensure_session`] so both
-/// verbs write the same rows in the same order.
-fn register_session_in_tx(
+/// verbs write the same rows in the same order. An ensure calls this directly
+/// rather than through the idempotency wrapper, so it never replays the stored
+/// response of a registration whose session has since exited.
+fn register_session_rows_in_tx(
     tx: &rusqlite::Transaction<'_>,
     req: &RegisterSessionReq,
     now: i64,
 ) -> Result<SessionHandle> {
     let lease_now = advance_lease_clock(tx, now)?;
+    if active_session_for_principal_tx(tx, req.agent_principal_id.as_str(), req.role)?.is_some() {
+        return Err(CoveyError::SessionAlreadyActive {
+            agent_principal_id: req.agent_principal_id.as_str().to_owned(),
+            role: req.role,
+        });
+    }
+    let session_token = crate::model::make_id("session");
+    tx.execute(
+        r#"
+        INSERT INTO sessions (
+            session_token, agent_principal_id, agent_instance_id, role, state,
+            active_subtask_id, last_heartbeat_at, last_heartbeat_tick, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?6, ?6)
+        "#,
+        params![
+            session_token,
+            req.agent_principal_id.as_str(),
+            req.agent_instance_id.as_str(),
+            session_role_name(req.role),
+            session_state_name(SessionState::Active),
+            now,
+            lease_now,
+        ],
+    )?;
+    let handle = SessionHandle::new(
+        session_token,
+        req.agent_principal_id.as_str().to_owned(),
+        req.agent_instance_id.as_str().to_owned(),
+        req.role,
+    );
+    crate::store::record_session_heartbeat(tx, handle.session_token.as_str(), now)?;
+    append_session_event(
+        tx,
+        EventType::SessionRegistered,
+        ObjectType::Session,
+        handle.session_token.as_str(),
+        handle.session_token.as_str(),
+        &handle,
+        now,
+    )?;
+    Ok(handle)
+}
+
+/// Registers a session once per `(principal, register_session, idempotency_key)`.
+///
+/// The idempotency actor is the principal, not the session token: a session
+/// does not exist yet when the record is written. The store writes the new
+/// session's heartbeat from [`register_session_rows_in_tx`].
+fn register_session_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    req: &RegisterSessionReq,
+    now: i64,
+) -> Result<SessionHandle> {
     crate::store::with_idempotent_mutation(
         tx,
         req.agent_principal_id.as_str(),
@@ -380,50 +441,7 @@ fn register_session_in_tx(
         &req.idempotency_key,
         req,
         TimestampMs::parse(now)?,
-        || {
-            if active_session_for_principal_tx(tx, req.agent_principal_id.as_str(), req.role)?
-                .is_some()
-            {
-                return Err(CoveyError::SessionAlreadyActive {
-                    agent_principal_id: req.agent_principal_id.as_str().to_owned(),
-                    role: req.role,
-                });
-            }
-            let session_token = crate::model::make_id("session");
-            tx.execute(
-                r#"
-                INSERT INTO sessions (
-                    session_token, agent_principal_id, agent_instance_id, role, state,
-                    active_subtask_id, last_heartbeat_at, last_heartbeat_tick, created_at, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?6, ?6)
-                "#,
-                params![
-                    session_token,
-                    req.agent_principal_id.as_str(),
-                    req.agent_instance_id.as_str(),
-                    session_role_name(req.role),
-                    session_state_name(SessionState::Active),
-                    now,
-                    lease_now,
-                ],
-            )?;
-            let handle = SessionHandle::new(
-                session_token,
-                req.agent_principal_id.as_str().to_owned(),
-                req.agent_instance_id.as_str().to_owned(),
-                req.role,
-            );
-            append_session_event(
-                tx,
-                EventType::SessionRegistered,
-                ObjectType::Session,
-                handle.session_token.as_str(),
-                handle.session_token.as_str(),
-                &handle,
-                now,
-            )?;
-            Ok(handle)
-        },
+        || register_session_rows_in_tx(tx, req, now),
     )
 }
 

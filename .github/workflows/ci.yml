@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 jobs:
   rust:
@@ -32,3 +33,59 @@ jobs:
 
       - name: Tests
         run: cargo test --workspace --all-targets
+
+  coverage:
+    name: Engine coverage
+    runs-on: ubuntu-latest
+    # The suite runs once for the gate above; instrumenting it is slower, so
+    # this job measures on main and on demand rather than on every pull request.
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+
+      - name: Measure the workspace
+        run: cargo llvm-cov --workspace --all-targets --lcov --output-path lcov.info
+
+      # Core modules once carried `coverage(off)`, which made them invisible to
+      # the report. A coverage number is only worth publishing if the engine is
+      # actually in it, so this refuses a report that omits an engine file.
+      - name: Assert the engine is in the report
+        run: |
+          set -eu
+          missing=0
+          for file in \
+            src/store.rs \
+            src/ops/queue.rs \
+            src/ops/workflow/lifecycle.rs \
+            src/ops/workflow/artifact_review.rs \
+            src/ops/workflow/status.rs \
+            src/ops/meta_task.rs \
+            src/ops/session.rs; do
+            if ! grep -q "^SF:.*/${file}$" lcov.info; then
+              echo "::error file=${file}::${file} is missing from the coverage report"
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - name: Upload the report
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-coverage-lcov
+          path: lcov.info

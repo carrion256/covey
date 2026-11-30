@@ -27,6 +27,7 @@ impl Covey {
         Ok(Self {
             db_path: None,
             conn: Mutex::new(conn),
+            read_conn: Mutex::new(None),
             clock,
             workflow: WorkflowProfile::default(),
             read_only: false,
@@ -69,6 +70,41 @@ fn in_memory_covey_exercises_shared_connection_read_paths() {
         meta_task_id
     );
     assert!(!covey.fetch_events(0, 10).expect("fetch events").is_empty());
+}
+
+#[test]
+fn a_memory_store_opened_by_path_reads_rows_its_writer_committed() {
+    let covey = Covey::open(":memory:").expect("open the in-memory store by path");
+    let session = covey
+        .register_session(
+            RegisterSessionReq::try_from_raw_parts(
+                "memory-path-orchestrator",
+                "memory-path-orchestrator-1",
+                SessionRole::Orchestrator,
+                "register-memory-path",
+            )
+            .expect("valid session registration request"),
+        )
+        .expect("register session");
+    let meta_task_id = covey
+        .submit_meta_task(
+            SubmitMetaTaskReq::try_from_raw_parts(
+                session.session_token.clone(),
+                "read a memory store by its path",
+                "submit-memory-path",
+            )
+            .expect("valid submit-meta-task request"),
+        )
+        .expect("submit meta task");
+
+    assert_eq!(
+        covey
+            .meta_task_status(&meta_task_id)
+            .expect("a read must see the store its writer committed")
+            .meta_task()
+            .meta_task_id,
+        meta_task_id
+    );
 }
 
 #[test]
@@ -2900,6 +2936,31 @@ fn openspec_archive_cleanup_can_retry_after_released_failed_claim() {
         )
         .expect("release failed cleanup claim");
 
+    let previous_claim_id = first.cleanup_claim_id.to_string();
+    let released_snapshot: (String, i64, i64, String, i64, i64) = {
+        let conn = covey.conn.lock().expect("covey connection mutex");
+        conn.query_row(
+            "SELECT owner_session_token, fence_seq, lease_deadline, state, created_at, updated_at
+             FROM claims WHERE claim_id = ?1",
+            params![previous_claim_id.as_str()],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .expect("read released cleanup claim row")
+    };
+    assert_eq!(
+        released_snapshot.3, "released",
+        "releasing the failed round leaves its claim row released"
+    );
+
     let second = covey
         .begin_openspec_archive_cleanup(
             BeginOpenSpecArchiveCleanupReq::try_from_raw_parts(
@@ -2913,9 +2974,120 @@ fn openspec_archive_cleanup_can_retry_after_released_failed_claim() {
         .expect("begin retry cleanup");
 
     assert_eq!(first.cleanup_subtask_id, second.cleanup_subtask_id);
-    assert_eq!(first.cleanup_claim_id, second.cleanup_claim_id);
+    assert_ne!(
+        first.cleanup_claim_id, second.cleanup_claim_id,
+        "a retried round mints a fresh claim id instead of reusing the released one"
+    );
     assert_ne!(first.fence_seq, second.fence_seq);
     assert_eq!(second.open_archive_blockers.len(), 1);
+
+    let retried_claim_id = second.cleanup_claim_id.to_string();
+    let cleanup_subtask_id = second.cleanup_subtask_id.to_string();
+
+    let released_after: (String, i64, i64, String, i64, i64) = {
+        let conn = covey.conn.lock().expect("covey connection mutex");
+        conn.query_row(
+            "SELECT owner_session_token, fence_seq, lease_deadline, state, created_at, updated_at
+             FROM claims WHERE claim_id = ?1",
+            params![previous_claim_id.as_str()],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .expect("read released cleanup claim row after the retry")
+    };
+    assert_eq!(
+        released_after, released_snapshot,
+        "the released claim row is history: the retry must not rewrite its owner, fence, lease, state, or timestamps"
+    );
+
+    let held_claims: Vec<(String, String)> = {
+        let conn = covey.conn.lock().expect("covey connection mutex");
+        let mut stmt = conn
+            .prepare(
+                "SELECT claim_id, owner_session_token FROM claims
+                 WHERE subtask_id = ?1 AND state = 'held'
+                 ORDER BY claim_id ASC",
+            )
+            .expect("prepare held cleanup claim read");
+        stmt.query_map(params![cleanup_subtask_id.as_str()], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .expect("query held cleanup claims")
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .expect("collect held cleanup claims")
+    };
+    assert_eq!(
+        held_claims.len(),
+        1,
+        "the retried round holds exactly one claim for the cleanup subtask"
+    );
+    assert_eq!(held_claims[0].0, retried_claim_id);
+    assert_eq!(held_claims[0].1, "session-orch-archive");
+
+    let (subtask_state, subtask_current_claim): (String, Option<String>) = {
+        let conn = covey.conn.lock().expect("covey connection mutex");
+        conn.query_row(
+            "SELECT state, current_claim_id FROM subtasks WHERE subtask_id = ?1",
+            params![cleanup_subtask_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read cleanup subtask row")
+    };
+    assert_eq!(
+        subtask_state, "in_progress",
+        "the retried round owns the cleanup subtask"
+    );
+    assert_eq!(subtask_current_claim, Some(retried_claim_id.clone()));
+
+    let (bound_claim_id, cleanup_proof): (String, Option<String>) = {
+        let conn = covey.conn.lock().expect("covey connection mutex");
+        conn.query_row(
+            "SELECT cleanup_claim_id, archive_proof_digest
+             FROM openspec_archive_cleanup_claims WHERE openspec_change_id = ?1",
+            params!["change-cleanup-retry"],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read cleanup claim bookkeeping row")
+    };
+    assert_eq!(bound_claim_id, retried_claim_id);
+    assert_eq!(
+        cleanup_proof, None,
+        "a retried round has not recorded an archive proof"
+    );
+
+    let blocked_rows: i64 = {
+        let conn = covey.conn.lock().expect("covey connection mutex");
+        conn.query_row(
+            "SELECT COUNT(*) FROM openspec_archive_status
+             WHERE openspec_change_id = ?1 AND state = 'blocked'",
+            params!["change-cleanup-retry"],
+            |row| row.get(0),
+        )
+        .expect("count blocked archive rows")
+    };
+    assert_eq!(
+        blocked_rows, 1,
+        "the archive stays blocked while the round is unfinished"
+    );
+    let proved_rows: i64 = {
+        let conn = covey.conn.lock().expect("covey connection mutex");
+        conn.query_row(
+            "SELECT COUNT(*) FROM openspec_archive_status
+             WHERE openspec_change_id = ?1 AND archive_proof_digest IS NOT NULL",
+            params!["change-cleanup-retry"],
+            |row| row.get(0),
+        )
+        .expect("count proved archive rows")
+    };
+    assert_eq!(proved_rows, 0, "a given-up round records no archive proof");
 }
 
 #[test]
@@ -2949,6 +3121,31 @@ fn openspec_archive_cleanup_can_retry_after_expired_cleanup_claim() {
         )
         .expect("begin first cleanup");
 
+    let previous_claim_id = first.cleanup_claim_id.to_string();
+    let previous_snapshot: (String, i64, i64, String, i64, i64) = {
+        let conn = covey.conn.lock().expect("covey connection mutex");
+        conn.query_row(
+            "SELECT owner_session_token, fence_seq, lease_deadline, state, created_at, updated_at
+             FROM claims WHERE claim_id = ?1",
+            params![previous_claim_id.as_str()],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .expect("read expired cleanup claim row")
+    };
+    assert_eq!(
+        previous_snapshot.3, "held",
+        "the first round holds its cleanup claim until the lease runs out"
+    );
+
     clock.advance(700_000);
 
     let second = covey
@@ -2964,9 +3161,129 @@ fn openspec_archive_cleanup_can_retry_after_expired_cleanup_claim() {
         .expect("begin retry cleanup after expiry");
 
     assert_eq!(first.cleanup_subtask_id, second.cleanup_subtask_id);
-    assert_eq!(first.cleanup_claim_id, second.cleanup_claim_id);
+    assert_ne!(
+        first.cleanup_claim_id, second.cleanup_claim_id,
+        "an expired round's retry mints a fresh claim id instead of reusing the dead one"
+    );
     assert_ne!(first.fence_seq, second.fence_seq);
     assert_eq!(second.open_archive_blockers.len(), 1);
+
+    let retried_claim_id = second.cleanup_claim_id.to_string();
+    let cleanup_subtask_id = second.cleanup_subtask_id.to_string();
+    let retry_now = clock.wall_now_ms();
+
+    let expired_after: (String, i64, i64, String, i64, i64) = {
+        let conn = covey.conn.lock().expect("covey connection mutex");
+        conn.query_row(
+            "SELECT owner_session_token, fence_seq, lease_deadline, state, created_at, updated_at
+             FROM claims WHERE claim_id = ?1",
+            params![previous_claim_id.as_str()],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .expect("read expired cleanup claim row after the retry")
+    };
+    assert_eq!(expired_after.0, previous_snapshot.0);
+    assert_eq!(expired_after.1, previous_snapshot.1);
+    assert_eq!(expired_after.2, previous_snapshot.2);
+    assert_eq!(expired_after.4, previous_snapshot.4);
+    assert_eq!(
+        expired_after.3, "expired",
+        "the stale-retire path records the expired claim it retired"
+    );
+    assert_eq!(
+        expired_after.5, retry_now,
+        "retirement records its own instant and leaves the earlier owner, fence, lease, and creation time alone"
+    );
+
+    let held_claims: Vec<(String, String)> = {
+        let conn = covey.conn.lock().expect("covey connection mutex");
+        let mut stmt = conn
+            .prepare(
+                "SELECT claim_id, owner_session_token FROM claims
+                 WHERE subtask_id = ?1 AND state = 'held'
+                 ORDER BY claim_id ASC",
+            )
+            .expect("prepare held cleanup claim read");
+        stmt.query_map(params![cleanup_subtask_id.as_str()], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .expect("query held cleanup claims")
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .expect("collect held cleanup claims")
+    };
+    assert_eq!(
+        held_claims.len(),
+        1,
+        "the retried round holds exactly one claim for the cleanup subtask"
+    );
+    assert_eq!(held_claims[0].0, retried_claim_id);
+    assert_eq!(held_claims[0].1, "session-orch-archive");
+
+    let (subtask_state, subtask_current_claim): (String, Option<String>) = {
+        let conn = covey.conn.lock().expect("covey connection mutex");
+        conn.query_row(
+            "SELECT state, current_claim_id FROM subtasks WHERE subtask_id = ?1",
+            params![cleanup_subtask_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read cleanup subtask row")
+    };
+    assert_eq!(
+        subtask_state, "in_progress",
+        "the retried round owns the cleanup subtask"
+    );
+    assert_eq!(subtask_current_claim, Some(retried_claim_id.clone()));
+
+    let (bound_claim_id, cleanup_proof): (String, Option<String>) = {
+        let conn = covey.conn.lock().expect("covey connection mutex");
+        conn.query_row(
+            "SELECT cleanup_claim_id, archive_proof_digest
+             FROM openspec_archive_cleanup_claims WHERE openspec_change_id = ?1",
+            params!["change-cleanup-expired"],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read cleanup claim bookkeeping row")
+    };
+    assert_eq!(bound_claim_id, retried_claim_id);
+    assert_eq!(
+        cleanup_proof, None,
+        "a retried round has not recorded an archive proof"
+    );
+
+    let blocked_rows: i64 = {
+        let conn = covey.conn.lock().expect("covey connection mutex");
+        conn.query_row(
+            "SELECT COUNT(*) FROM openspec_archive_status
+             WHERE openspec_change_id = ?1 AND state = 'blocked'",
+            params!["change-cleanup-expired"],
+            |row| row.get(0),
+        )
+        .expect("count blocked archive rows")
+    };
+    assert_eq!(
+        blocked_rows, 1,
+        "the archive stays blocked while the round is unfinished"
+    );
+    let proved_rows: i64 = {
+        let conn = covey.conn.lock().expect("covey connection mutex");
+        conn.query_row(
+            "SELECT COUNT(*) FROM openspec_archive_status
+             WHERE openspec_change_id = ?1 AND archive_proof_digest IS NOT NULL",
+            params!["change-cleanup-expired"],
+            |row| row.get(0),
+        )
+        .expect("count proved archive rows")
+    };
+    assert_eq!(proved_rows, 0, "a given-up round records no archive proof");
 }
 
 #[test]
@@ -3054,6 +3371,31 @@ fn finish_openspec_archive_cleanup_resolves_all_open_blockers_for_one_change() {
         )
         .expect("begin cleanup");
 
+    let cleanup_claim_id = cleanup.cleanup_claim_id.to_string();
+    let cleanup_subtask_id = cleanup.cleanup_subtask_id.to_string();
+    let claim_before_finish: (String, i64, i64, String, i64) = {
+        let conn = covey.conn.lock().expect("covey connection mutex");
+        conn.query_row(
+            "SELECT owner_session_token, fence_seq, lease_deadline, state, created_at
+             FROM claims WHERE claim_id = ?1",
+            params![cleanup_claim_id.as_str()],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .expect("read cleanup claim row")
+    };
+    assert_eq!(
+        claim_before_finish.3, "held",
+        "the cleanup round starts by holding its claim"
+    );
+
     let finish = covey
         .finish_openspec_archive_cleanup(
             FinishOpenSpecArchiveCleanupReq::try_from_raw_parts(
@@ -3067,6 +3409,21 @@ fn finish_openspec_archive_cleanup_resolves_all_open_blockers_for_one_change() {
             .expect("valid cleanup finish"),
         )
         .expect("finish cleanup");
+
+    let claim_pointer_after_finish: Option<String> = {
+        let conn = covey.conn.lock().expect("covey connection mutex");
+        conn.query_row(
+            "SELECT current_claim_id FROM subtasks WHERE subtask_id = ?1",
+            params![cleanup_subtask_id.as_str()],
+            |row| row.get(0),
+        )
+        .expect("read cleanup subtask claim pointer")
+    };
+    assert_eq!(
+        claim_pointer_after_finish, None,
+        "finishing clears the cleanup subtask's claim pointer"
+    );
+
     let finish_again = covey
         .finish_openspec_archive_cleanup(
             FinishOpenSpecArchiveCleanupReq::try_from_raw_parts(
@@ -3080,6 +3437,78 @@ fn finish_openspec_archive_cleanup_resolves_all_open_blockers_for_one_change() {
             .expect("valid cleanup finish"),
         )
         .expect("finish cleanup idempotently");
+
+    let (subtask_state_sql, claim_pointer_after_replay): (String, Option<String>) = {
+        let conn = covey.conn.lock().expect("covey connection mutex");
+        conn.query_row(
+            "SELECT state, current_claim_id FROM subtasks WHERE subtask_id = ?1",
+            params![cleanup_subtask_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read finished cleanup subtask")
+    };
+    assert_eq!(subtask_state_sql, "abandoned");
+    assert_eq!(
+        subtask_state_sql
+            .parse::<crate::SubtaskState>()
+            .expect("cleanup subtask state decodes"),
+        crate::SubtaskState::Abandoned,
+        "a finished cleanup round settles as the detached abandoned state"
+    );
+    assert_eq!(
+        claim_pointer_after_replay, None,
+        "no later finish may attach a claim to the settled cleanup subtask"
+    );
+
+    let held_cleanup_claims: i64 = {
+        let conn = covey.conn.lock().expect("covey connection mutex");
+        conn.query_row(
+            "SELECT COUNT(*) FROM claims WHERE subtask_id = ?1 AND state = 'held'",
+            params![cleanup_subtask_id.as_str()],
+            |row| row.get(0),
+        )
+        .expect("count held cleanup claims")
+    };
+    assert_eq!(held_cleanup_claims, 0);
+
+    let claim_after_finish: (String, i64, i64, String, i64) = {
+        let conn = covey.conn.lock().expect("covey connection mutex");
+        conn.query_row(
+            "SELECT owner_session_token, fence_seq, lease_deadline, state, created_at
+             FROM claims WHERE claim_id = ?1",
+            params![cleanup_claim_id.as_str()],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .expect("read finished cleanup claim row")
+    };
+    assert_eq!(claim_after_finish.0, claim_before_finish.0);
+    assert_eq!(claim_after_finish.1, claim_before_finish.1);
+    assert_eq!(claim_after_finish.2, claim_before_finish.2);
+    assert_eq!(claim_after_finish.4, claim_before_finish.4);
+    assert_eq!(
+        claim_after_finish.3, "released",
+        "settling releases the cleanup claim and keeps its owner, fence, and lease"
+    );
+
+    let (meta_state, meta_closure): (String, Option<String>) = {
+        let conn = covey.conn.lock().expect("covey connection mutex");
+        conn.query_row(
+            "SELECT state, closure FROM meta_tasks WHERE meta_task_id = 'openspec:change-finish'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read parent meta task")
+    };
+    assert_eq!(meta_state, "completed");
+    assert_eq!(meta_closure, Some("done".to_owned()));
 
     assert_eq!(finish.archived_queue_ids.len(), 2);
     assert_eq!(finish.archived_queue_ids, finish_again.archived_queue_ids);
@@ -3496,7 +3925,7 @@ fn stuck_subtasks_exclude_failed_work_superseded_by_followup_chain() {
 }
 
 #[test]
-fn observability_queries_skip_invalid_claim_session_attachments() {
+fn observability_queries_reject_invalid_claim_session_attachments() {
     let now = 1_700_000_000_000;
     let clock = Arc::new(ManualClock::new(now));
     let covey = Covey::open_in_memory_with_clock(clock).expect("open in-memory covey");
@@ -3566,21 +3995,71 @@ fn observability_queries_skip_invalid_claim_session_attachments() {
         .expect("attach valid worker session to subtask");
     }
 
+    let stuck_error = match covey.list_stuck_subtasks(1_000, 10) {
+        Ok(rows) => panic!(
+            "stuck query must fail loud on the malformed attachment; it returned {} rows",
+            rows.len()
+        ),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(
+            &stuck_error,
+            CoveyError::InvalidObservabilityRow { reason } if reason.contains("work-bad")
+        ),
+        "stuck query must name the malformed subtask row: {stuck_error:?}"
+    );
+
+    let expiring_error = match covey.list_expiring_claims(30_000, 10) {
+        Ok(rows) => panic!(
+            "expiring query must fail loud on the malformed attachment; it returned {} rows",
+            rows.len()
+        ),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(
+            &expiring_error,
+            CoveyError::InvalidObservabilityRow { reason } if reason.contains("claim-bad")
+        ),
+        "expiring query must name the malformed claim row: {expiring_error:?}"
+    );
+
+    {
+        let conn = covey.conn.lock().expect("covey connection mutex");
+        conn.execute(
+            "UPDATE sessions SET active_subtask_id = 'work-bad' WHERE session_token = 'session-bad'",
+            [],
+        )
+        .expect("repair invalid worker session attachment");
+    }
+
     let stuck = covey
         .list_stuck_subtasks(1_000, 10)
-        .expect("stuck query skips invalid attachment");
-    assert_eq!(stuck.len(), 1);
-    assert_eq!(stuck[0].subtask().subtask_id, "work-good");
+        .expect("repaired stuck query reads every row");
+    assert_eq!(stuck.len(), 2);
+    let good = stuck
+        .iter()
+        .find(|row| row.subtask().subtask_id == "work-good")
+        .expect("valid stuck row is still reported");
+    assert_eq!(
+        good.session().expect("stuck session").session_token,
+        "session-good"
+    );
 
     let expiring = covey
         .list_expiring_claims(30_000, 10)
-        .expect("expiring query skips invalid attachment");
-    assert_eq!(expiring.len(), 1);
-    assert_eq!(expiring[0].claim().claim_id, "claim-good");
+        .expect("repaired expiring query reads every row");
+    assert_eq!(expiring.len(), 2);
+    assert!(
+        expiring
+            .iter()
+            .any(|row| row.claim().claim_id == "claim-good")
+    );
 }
 
 #[test]
-fn apply_gate_requeues_orphaned_ready_for_apply_item_before_claiming() {
+fn apply_gate_refuses_superseded_pair_and_claims_genuine_orphan() {
     let clock = Arc::new(ManualClock::new(1_700_000_000_000));
     let covey = Covey::open_in_memory_with_clock(clock).expect("open in-memory covey");
     let digest = "blake3:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -3635,28 +4114,136 @@ fn apply_gate_requeues_orphaned_ready_for_apply_item_before_claiming() {
         .expect("insert approved review");
         conn.execute(
             "INSERT INTO ready_queue (queue_id, artifact_digest, subtask_id, settlement_target, state, claimed_by_session_token, claim_fence_seq, claim_lease_deadline, enqueued_at, updated_at)
-             VALUES ('queue-old', ?1, 'ready-work', 'canonical', 'superseded', NULL, NULL, NULL, 1, 2)",
+             VALUES ('queue-old', ?1, 'ready-work', 'canonical', 'queued', NULL, NULL, NULL, 1, 2)",
             params![digest],
         )
-        .expect("insert superseded queue row");
+        .expect("insert queued queue row");
     }
+
+    covey
+        .supersede_queue_item(
+            crate::SupersedeQueueItemReq::try_from_raw_parts(
+                "session-apply",
+                "queue-old",
+                "supersede-queue-old",
+            )
+            .expect("valid supersede request"),
+        )
+        .expect("supersede the orphaned pair");
 
     let before = covey.ready_queue_metrics().expect("read queue metrics");
     assert_eq!(before.queued_count(), 0);
 
-    let claim = covey
+    let refused = covey
         .claim_next_ready_queue_item(
             ClaimReadyQueueReq::try_from_raw_parts(
                 "session-apply",
                 30_000,
-                "claim-orphaned-ready-for-apply",
+                "claim-superseded-ready-for-apply",
             )
             .expect("valid ready queue claim request"),
         )
-        .expect("claim ready queue succeeds")
-        .expect("orphaned ready-for-apply item should be requeued and claimed");
-    assert_eq!(claim.subtask_id.as_str(), "ready-work");
-    assert_ne!(claim.queue_id.as_str(), "queue-old");
+        .expect("claim ready queue runs");
+    assert!(
+        refused.is_none(),
+        "a superseded queue row must suppress the orphan sweep instead of requeueing the pair"
+    );
+
+    let after = covey
+        .ready_queue_metrics()
+        .expect("read queue metrics after the refusal");
+    assert_eq!(after.queued_count(), 0);
+
+    {
+        let conn = covey.conn.lock().expect("covey connection mutex");
+        let pair_rows: Vec<String> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT queue_id || ':' || state FROM ready_queue
+                     WHERE subtask_id = 'ready-work' AND artifact_digest = ?1
+                     ORDER BY queue_id ASC",
+                )
+                .expect("prepare superseded queue row read");
+            stmt.query_map(params![digest], |row| row.get::<_, String>(0))
+                .expect("query queue rows for the pair")
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .expect("collect queue rows for the pair")
+        };
+        assert_eq!(
+            pair_rows,
+            vec!["queue-old:superseded".to_owned()],
+            "no fresh ready_queue row may appear for a superseded pair"
+        );
+        let subtask_state: String = conn
+            .query_row(
+                "SELECT state FROM subtasks WHERE subtask_id = 'ready-work'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read work subtask state");
+        assert_eq!(
+            subtask_state, "abandoned",
+            "superseding moves the work subtask off ready_for_apply"
+        );
+    }
+
+    // The refusal is specific to the superseded pair: a genuinely orphaned
+    // ready-for-apply item with no queue row at all is still requeued and
+    // claimed. It needs its own live meta task, because superseding the only
+    // ready work closes `meta-apply` and a closed meta task is not schedulable.
+    let orphan_digest = "blake3:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    {
+        let conn = covey.conn.lock().expect("covey connection mutex");
+        conn.execute(
+            "INSERT INTO meta_tasks (meta_task_id, prompt_text, state, created_by, created_at, updated_at)
+             VALUES ('meta-orphan', 'orphan apply fixture', 'active', 'session-orch', 1, 1)",
+            [],
+        )
+        .expect("insert orphan meta task");
+        conn.execute(
+            "INSERT INTO subtasks (subtask_id, meta_task_id, title, kind, review_target_subtask_id, review_target_artifact_digest, state, current_claim_id, artifact_digest, priority, completion_policy, routing_key, created_at, updated_at)
+             VALUES ('ready-orphan', 'meta-orphan', 'orphan work', 'work', NULL, NULL, 'available', NULL, NULL, 1, 'canonical_apply', 'mutai', 1, 1)",
+            [],
+        )
+        .expect("insert orphan work subtask");
+        conn.execute(
+            "INSERT INTO artifacts (artifact_digest, artifact_kind, base_rev, produced_by_subtask_id, produced_by_session, manifest_path, changed_paths_digest, created_at)
+             VALUES (?1, 'patch_bundle', 'base', 'ready-orphan', 'session-orch', 'artifact-orphan.json', ?1, 1)",
+            params![orphan_digest],
+        )
+        .expect("insert orphan artifact");
+        conn.execute(
+            "UPDATE subtasks SET state = 'ready_for_apply', artifact_digest = ?1 WHERE subtask_id = 'ready-orphan'",
+            params![orphan_digest],
+        )
+        .expect("mark orphan work ready for apply");
+        conn.execute(
+            "INSERT INTO subtasks (subtask_id, meta_task_id, title, kind, review_target_subtask_id, review_target_artifact_digest, state, current_claim_id, artifact_digest, priority, completion_policy, routing_key, created_at, updated_at)
+             VALUES ('review-orphan', 'meta-orphan', 'review orphan work', 'review', 'ready-orphan', ?1, 'decided', NULL, NULL, 1, 'canonical_apply', 'mutai', 1, 1)",
+            params![orphan_digest],
+        )
+        .expect("insert orphan review subtask");
+        conn.execute(
+            "INSERT INTO reviews (review_id, subtask_id, artifact_digest, review_subtask_id, reviewer_session, state, verdict, findings_digest, created_at, updated_at)
+             VALUES ('review-orphan-decided', 'ready-orphan', ?1, 'review-orphan', 'session-orch', 'decided', 'approve', ?1, 1, 1)",
+            params![orphan_digest],
+        )
+        .expect("insert orphan approved review");
+    }
+
+    let claimed = covey
+        .claim_next_ready_queue_item(
+            ClaimReadyQueueReq::try_from_raw_parts(
+                "session-apply",
+                30_000,
+                "claim-genuine-orphan-ready-for-apply",
+            )
+            .expect("valid ready queue claim request"),
+        )
+        .expect("claim genuine orphan succeeds")
+        .expect("a ready-for-apply item with no queue row must be requeued and claimed");
+    assert_eq!(claimed.subtask_id.as_str(), "ready-orphan");
+    assert_ne!(claimed.queue_id.as_str(), "queue-old");
 }
 
 #[test]
@@ -4569,10 +5156,10 @@ fn claim_candidate_lookup_queries_use_candidate_indexes() {
         &conn,
         r#"
         UPDATE conflicts
-        SET resolution_state = ?1,
-            detected_at = ?2
+        SET resolution_state = ?1
         WHERE conflict_kind = 'reservation_overlap'
           AND resolution_state != 'resolved'
+          AND detected_at <= ?2
           AND json_extract(payload_json, '$.reservation_id') = ?3
         "#,
         params!["resolved", 1_700_000_000_000_i64, "reservation-1"],
@@ -4587,10 +5174,10 @@ fn claim_candidate_lookup_queries_use_candidate_indexes() {
         &conn,
         r#"
         UPDATE conflicts
-        SET resolution_state = ?1,
-            detected_at = ?2
+        SET resolution_state = ?1
         WHERE conflict_kind = 'reservation_overlap'
           AND resolution_state != 'resolved'
+          AND detected_at <= ?2
           AND json_extract(payload_json, '$.overlapping_reservation_id') = ?3
         "#,
         params!["resolved", 1_700_000_000_000_i64, "reservation-1"],
@@ -4599,6 +5186,68 @@ fn claim_candidate_lookup_queries_use_candidate_indexes() {
         "reservation-overlap overlapping conflict resolution",
         &reservation_overlapping_conflict_plan,
         "idx_conflicts_reservation_overlap_overlapping",
+    );
+
+    // Resolution moves the conflict to resolved and leaves the detection
+    // instant alone; a conflict detected after the resolution instant stays
+    // open.
+    conn.execute(
+        r#"
+        INSERT INTO conflicts (
+            conflict_id, object_type, object_id, conflict_kind, payload_json, detected_at, resolution_state
+        ) VALUES
+            ('conflict-open-subject', 'reservation', 'reservation-1', 'reservation_overlap',
+             '{"reservation_id":"reservation-1","overlapping_reservation_id":"reservation-2"}',
+             1_699_999_995_000, 'open'),
+            ('conflict-open-overlapping', 'reservation', 'reservation-1', 'reservation_overlap',
+             '{"reservation_id":"reservation-3","overlapping_reservation_id":"reservation-1"}',
+             1_699_999_997_000, 'open'),
+            ('conflict-detected-later', 'reservation', 'reservation-1', 'reservation_overlap',
+             '{"reservation_id":"reservation-1","overlapping_reservation_id":"reservation-4"}',
+             1_700_000_001_000, 'open')
+        "#,
+        [],
+    )
+    .expect("seed reservation-overlap conflicts");
+
+    let tx = conn
+        .unchecked_transaction()
+        .expect("begin reservation-overlap resolution transaction");
+    crate::overlap::resolve_reservation_overlap_conflicts(&tx, "reservation-1", 1_700_000_000_000)
+        .expect("resolve reservation-overlap conflicts");
+    tx.commit().expect("commit conflict resolution");
+
+    let mut resolved_stmt = conn
+        .prepare(
+            "SELECT conflict_id, detected_at FROM conflicts
+             WHERE resolution_state = 'resolved'
+             ORDER BY conflict_id ASC",
+        )
+        .expect("prepare resolved conflict read");
+    let resolved: Vec<(String, i64)> = resolved_stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .expect("query resolved conflicts")
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .expect("collect resolved conflicts");
+    assert_eq!(
+        resolved,
+        vec![
+            ("conflict-open-overlapping".to_owned(), 1_699_999_997_000),
+            ("conflict-open-subject".to_owned(), 1_699_999_995_000),
+        ],
+        "resolution must resolve both sides and keep each detection instant"
+    );
+
+    let later_state: String = conn
+        .query_row(
+            "SELECT resolution_state FROM conflicts WHERE conflict_id = 'conflict-detected-later'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read later-detected conflict state");
+    assert_eq!(
+        later_state, "open",
+        "a conflict detected after the resolution instant stays open"
     );
 }
 

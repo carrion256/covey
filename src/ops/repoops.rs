@@ -1,5 +1,3 @@
-#![cfg_attr(coverage_nightly, coverage(off))]
-
 use std::{borrow::Cow, collections::HashMap, time::Instant};
 
 use rusqlite::{OptionalExtension, params};
@@ -31,8 +29,9 @@ impl Covey {
         req: RepoopsAuthoritySnapshotReq,
     ) -> Result<RepoopsAuthoritySnapshot> {
         let started_at = Instant::now();
-        let now = self.clock.wall_now_ms();
+        let wall_now = self.clock.wall_now_ms();
         let result = self.with_read_tx(|tx| {
+            let now = crate::store::effective_lease_now_read(tx, wall_now)?;
             let claim =
                 require_current_claim(tx, &req.session_token, &req.claim_id, req.fence_seq)?;
             let subtask = load_subtask_tx(tx, &claim.subtask_id)?;

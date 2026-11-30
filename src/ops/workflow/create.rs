@@ -1,5 +1,3 @@
-#![cfg_attr(coverage_nightly, coverage(off))]
-
 use std::time::Instant;
 
 use rusqlite::{Transaction, params};
@@ -151,20 +149,47 @@ fn insert_subtask_dependencies_tx(
 }
 
 /// The state of a dependency that can never satisfy the claim gate, when it is
-/// one: a `failed` or `abandoned` subtask with no review follow-up that could
-/// stand in for it. Cancelling a meta task abandons its open subtasks, so this
-/// also covers work whose meta task was cancelled.
+/// one: a `failed` or `abandoned` subtask whose whole repair follow-up chain
+/// ended the same way.
+///
+/// A single follow-up row is not proof the dependency can still progress: that
+/// follow-up may itself have been abandoned, and a follow-up of it may exist.
+/// The chain is walked to its end, so only a dependency with no follow-up that
+/// can still run is refused. Cancelling a meta task abandons its open subtasks,
+/// so this also covers work whose meta task was cancelled.
 fn dead_dependency_state(tx: &Transaction<'_>, subtask_id: &str) -> Result<Option<SubtaskState>> {
     let state = load_subtask_tx(tx, subtask_id)?.state();
     if !matches!(state, SubtaskState::Failed | SubtaskState::Abandoned) {
         return Ok(None);
     }
-    let has_followup: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM review_followup_subtasks WHERE source_subtask_id = ?1)",
-        params![subtask_id],
+    let live_followup_count: i64 = tx.query_row(
+        r#"
+        WITH RECURSIVE followup_chain(followup_subtask_id) AS (
+            SELECT f.followup_subtask_id
+            FROM review_followup_subtasks f
+            WHERE f.source_subtask_id = ?1
+            UNION
+            SELECT f.followup_subtask_id
+            FROM review_followup_subtasks f
+            JOIN followup_chain chain
+              ON f.source_subtask_id = chain.followup_subtask_id
+        )
+        SELECT EXISTS(
+            SELECT 1
+            FROM followup_chain chain
+            JOIN subtasks followup
+              ON followup.subtask_id = chain.followup_subtask_id
+            WHERE followup.state NOT IN (?2, ?3)
+        )
+        "#,
+        params![
+            subtask_id,
+            subtask_state_name(SubtaskState::Failed),
+            subtask_state_name(SubtaskState::Abandoned),
+        ],
         |row| row.get(0),
     )?;
-    Ok((!has_followup).then_some(state))
+    Ok((live_followup_count == 0).then_some(state))
 }
 
 #[allow(clippy::too_many_arguments)]

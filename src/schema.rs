@@ -58,6 +58,7 @@ const fn event_type_name(event_type: EventType) -> &'static str {
         EventType::ApplyGateBlockerRecorded => "apply_gate_blocker_recorded",
         EventType::SettlementReconcileBlockerRecorded => "settlement_reconcile_blocker_recorded",
         EventType::ReadyQueueApplied => "ready_queue_applied",
+        EventType::LandingReceiptRecorded => "landing_receipt_recorded",
         EventType::OpenSpecArchiveStatusRecorded => "open_spec_archive_status_recorded",
         EventType::ReadyQueueSuperseded => "ready_queue_superseded",
         EventType::ReservationRequested => "reservation_requested",
@@ -99,21 +100,49 @@ impl<'a> From<&'a str> for EventActor<'a> {
 /// their timeout.
 pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(5);
 
-/// The busy timeout comes first so that every later statement, including the
-/// switch to WAL on a store another process is opening, waits for a lock
-/// instead of failing at once.
+/// The busy timeout comes first so that every later statement waits for a lock
+/// instead of failing at once. The write-ahead switch is the exception and is
+/// retried separately (see [`switch_to_wal`]).
 pub(crate) fn apply_pragmas(conn: &Connection) -> Result<()> {
     conn.busy_timeout(LOCK_WAIT)?;
     conn.execute_batch(
         r#"
         PRAGMA foreign_keys = ON;
-        PRAGMA journal_mode = WAL;
         PRAGMA synchronous = FULL;
         PRAGMA wal_autocheckpoint = 1000;
         PRAGMA mmap_size = 268435456;
         "#,
     )?;
-    Ok(())
+    switch_to_wal(conn)
+}
+
+/// Switches the store to write-ahead logging, retrying under lock contention.
+///
+/// A journal-mode change needs the database locks but, unlike an ordinary
+/// statement, does not consult the busy handler: when another opener is
+/// migrating the store it answers `SQLITE_BUSY` at once. Retrying under the
+/// same bound the migration lock uses keeps concurrent opens from failing on
+/// that window; past the bound the answer is the retryable
+/// [`CoveyError::StoreBusy`]. A store that keeps its own journal mode (an
+/// in-memory database, for instance) is left alone.
+fn switch_to_wal(conn: &Connection) -> Result<()> {
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        match conn.query_row("PRAGMA journal_mode = WAL", [], |row| {
+            row.get::<_, String>(0)
+        }) {
+            Ok(_) => return Ok(()),
+            Err(error)
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                ) && Instant::now() < deadline =>
+            {
+                thread::sleep(MIGRATION_LOCK_POLL);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 mod generated_migrations {
@@ -459,5 +488,34 @@ mod tests {
             matches!(refused, Err(CoveyError::StoreBusy)),
             "unexpected result: {refused:?}"
         );
+    }
+
+    #[test]
+    fn the_write_ahead_switch_waits_out_another_connections_exclusive_lock() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("covey.db");
+        let holder = Connection::open(&db_path).expect("open the holding connection");
+        holder
+            .execute_batch("CREATE TABLE held (id INTEGER PRIMARY KEY);")
+            .expect("create a table so the file is a store");
+        holder
+            .execute_batch("BEGIN EXCLUSIVE")
+            .expect("hold the exclusive lock");
+        let opener = Connection::open(&db_path).expect("open the contending connection");
+        opener
+            .busy_timeout(Duration::ZERO)
+            .expect("model a statement the busy handler cannot help");
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            holder.execute_batch("COMMIT").expect("release the lock");
+        });
+
+        switch_to_wal(&opener).expect("the switch retries past the exclusive lock");
+        release.join().expect("release thread");
+
+        let mode: String = opener
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .expect("read the journal mode");
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
     }
 }

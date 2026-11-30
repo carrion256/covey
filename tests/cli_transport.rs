@@ -838,6 +838,30 @@ fn version_in_human_mode_prints_the_package_version_and_commit() {
     assert!(commit_is_shaped(commit), "unexpected commit: {commit}");
 }
 
+/// `--json` after a missing option value is a flag of its own, not that value:
+/// the caller asked for JSON output, so the usage error arrives as the JSON
+/// envelope. Under a terminal the mode is JSON only when the flag was read.
+#[cfg(target_os = "linux")]
+#[test]
+fn missing_option_value_before_json_is_a_json_error_envelope_on_a_terminal() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut script = Command::new("script");
+    let command_line = format!("{} meta submit --prompt-text --json", shell_quote(bin()));
+    script
+        .args(["-qec", command_line.as_str(), "/dev/null"])
+        .current_dir(dir.path())
+        .env_remove("COVEY_DB_PATH")
+        .env_remove("COVEY_LOG");
+    let output = script.output().expect("run covey under a pty");
+
+    assert_eq!(output.status.code(), Some(2), "a usage error exits 2");
+    let stdout = String::from_utf8_lossy(&output.stdout).replace('\r', "");
+    let payload: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("a JSON error envelope on the pty");
+    assert_eq!(payload["ok"], serde_json::Value::Bool(false));
+    assert_eq!(payload["code"], "invalid_args");
+}
+
 #[cfg(target_os = "linux")]
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', r"'\''"))

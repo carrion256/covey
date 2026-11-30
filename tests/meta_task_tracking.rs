@@ -218,6 +218,21 @@ impl Rig {
             .expect("count rows")
     }
 
+    /// Rows the store holds for one `(actor, operation, idempotency key)`.
+    fn idempotency_rows(&self, actor_key: &str, operation: &str, idempotency_key: &str) -> i64 {
+        let connection = Connection::open(&self.db_path).expect("open database");
+        connection
+            .query_row(
+                r#"
+                SELECT COUNT(*) FROM mutation_idempotency
+                WHERE actor_key = ?1 AND operation = ?2 AND idempotency_key = ?3
+                "#,
+                [actor_key, operation, idempotency_key],
+                |row| row.get(0),
+            )
+            .expect("count idempotency rows")
+    }
+
     /// Settles one subtask directly, standing in for a finished work lane.
     fn settle_subtask(&self, subtask_id: &str) {
         let connection = Connection::open(&self.db_path).expect("open database");
@@ -297,17 +312,27 @@ fn dedupe_hit_returns_the_same_id_and_writes_nothing() {
     assert!(!first.deduplicated);
     assert_eq!(first.state, MetaTaskState::Planning);
     let tasks_after_first = rig.table_count("meta_tasks");
-    let idempotency_after_first = rig.table_count("mutation_idempotency");
 
-    let second = rig.submit(rig.request().with_dedupe_key(dedupe_key));
-    assert!(second.deduplicated);
-    assert_eq!(second.state, MetaTaskState::Planning);
-    assert_eq!(second.meta_task_id, first.meta_task_id);
+    let hit_key = id_key("submit-meta");
+    let hit_request = || {
+        SubmitMetaTaskReq::try_from_raw_parts(
+            rig.orchestrator.clone(),
+            "typed meta task",
+            hit_key.clone(),
+        )
+        .expect("valid submit-meta-task request")
+        .with_dedupe_key(dedupe_key.clone())
+    };
+    let hit = rig.submit(hit_request());
+    assert!(hit.deduplicated);
+    assert_eq!(hit.state, MetaTaskState::Planning);
+    assert_eq!(hit.meta_task_id, first.meta_task_id);
+    assert!(hit.subtasks.is_empty(), "a dedupe hit files no subtasks");
     assert_eq!(rig.table_count("meta_tasks"), tasks_after_first);
     assert_eq!(
-        rig.table_count("mutation_idempotency"),
-        idempotency_after_first,
-        "a dedupe hit writes no idempotency row"
+        rig.idempotency_rows(&rig.orchestrator, "submit_meta_task", &hit_key),
+        1,
+        "a dedupe hit records its response under the request's idempotency key"
     );
     assert_eq!(rig.table_count("meta_task_dedupe_keys"), 1);
     assert_eq!(
@@ -315,6 +340,21 @@ fn dedupe_hit_returns_the_same_id_and_writes_nothing() {
             .len(),
         1,
         "a dedupe hit appends no second submission event"
+    );
+
+    let replayed = rig.submit(hit_request());
+    assert_eq!(replayed, hit, "a retry of the hit's key replays the hit");
+    assert_eq!(rig.table_count("meta_tasks"), tasks_after_first);
+    assert_eq!(
+        rig.idempotency_rows(&rig.orchestrator, "submit_meta_task", &hit_key),
+        1,
+        "a replay writes no second idempotency row"
+    );
+    assert_eq!(
+        rig.events_of(&first.meta_task_id, EventType::MetaTaskSubmitted)
+            .len(),
+        1,
+        "a replayed hit appends no second submission event"
     );
 }
 
@@ -430,6 +470,112 @@ fn several_open_tasks_under_one_key_resolve_to_the_newest() {
     let hit = rig.submit(rig.request().with_dedupe_key(dedupe_key));
     assert!(hit.deduplicated);
     assert_eq!(hit.meta_task_id, newer);
+}
+
+#[test]
+fn superseding_the_keyed_task_files_a_replacement_instead_of_a_hit() {
+    let rig = Rig::new();
+    let dedupe_key = MetaTaskDedupeKey::parse("intake-51".to_owned()).expect("valid dedupe key");
+    let first = rig.submit(rig.request().with_dedupe_key(dedupe_key.clone()));
+    let tasks_after_first = rig.table_count("meta_tasks");
+
+    let replacement = rig.submit(
+        SubmitMetaTaskReq::try_from_raw_parts(
+            rig.orchestrator.clone(),
+            "replacement intake",
+            id_key("submit-meta"),
+        )
+        .expect("valid submit-meta-task request")
+        .with_dedupe_key(dedupe_key)
+        .with_supersedes([parsed_id(&first.meta_task_id)]),
+    );
+
+    assert!(
+        !replacement.deduplicated,
+        "naming the keyed task in supersedes replaces it instead of hitting"
+    );
+    assert_ne!(replacement.meta_task_id, first.meta_task_id);
+    assert_eq!(rig.table_count("meta_tasks"), tasks_after_first + 1);
+    assert_eq!(
+        rig.table_count("meta_task_dedupe_keys"),
+        2,
+        "the replacement files under the same key"
+    );
+
+    let replaced_status = rig.status(&first.meta_task_id);
+    assert_eq!(
+        replaced_status.meta_task().state(),
+        MetaTaskState::Cancelled
+    );
+    assert_eq!(
+        replaced_status.meta_task().closure,
+        Some(MetaTaskClosure::Superseded)
+    );
+    assert_eq!(
+        replaced_status.superseded_by().map(MetaTaskId::as_str),
+        Some(replacement.meta_task_id.as_str())
+    );
+    assert_eq!(
+        rig.cancelled_event_closure(&first.meta_task_id),
+        Some(MetaTaskClosure::Superseded)
+    );
+    assert_eq!(
+        rig.status(&replacement.meta_task_id).supersedes(),
+        [parsed_id(&first.meta_task_id)]
+    );
+    assert_eq!(rig.table_count("meta_task_supersedes"), 1);
+}
+
+#[test]
+fn dedupe_hit_replay_reports_the_task_state_now() {
+    let rig = Rig::new();
+    let dedupe_key = MetaTaskDedupeKey::parse("intake-58".to_owned()).expect("valid dedupe key");
+    let first = rig.submit(rig.request().with_dedupe_key(dedupe_key.clone()));
+    let tasks_after_first = rig.table_count("meta_tasks");
+
+    let hit_key = id_key("submit-meta");
+    let hit_request = || {
+        SubmitMetaTaskReq::try_from_raw_parts(
+            rig.orchestrator.clone(),
+            "typed meta task",
+            hit_key.clone(),
+        )
+        .expect("valid submit-meta-task request")
+        .with_dedupe_key(dedupe_key.clone())
+    };
+    let hit = rig.submit(hit_request());
+    assert!(hit.deduplicated);
+    assert_eq!(hit.state, MetaTaskState::Planning);
+
+    // Filing a subtask moves the task out of planning, so the state the hit
+    // recorded is stale by the time the same key is retried.
+    rig.create_subtask(&first.meta_task_id);
+    assert_eq!(
+        rig.status(&first.meta_task_id).meta_task().state(),
+        MetaTaskState::Active
+    );
+
+    let replayed = rig.submit(hit_request());
+    assert!(replayed.deduplicated);
+    assert_eq!(replayed.meta_task_id, first.meta_task_id);
+    assert_eq!(
+        replayed.state,
+        MetaTaskState::Active,
+        "a replay reports the state the task reads now, not the one the hit froze"
+    );
+    assert!(replayed.subtasks.is_empty());
+    assert_eq!(rig.table_count("meta_tasks"), tasks_after_first);
+    assert_eq!(rig.table_count("meta_task_dedupe_keys"), 1);
+    assert_eq!(
+        rig.idempotency_rows(&rig.orchestrator, "submit_meta_task", &hit_key),
+        1
+    );
+    assert_eq!(
+        rig.events_of(&first.meta_task_id, EventType::MetaTaskSubmitted)
+            .len(),
+        1,
+        "a replayed hit files nothing and appends no event"
+    );
 }
 
 fn subtask_titles(titles: &[&str]) -> Vec<SubtaskTitle> {
@@ -942,31 +1088,34 @@ fn complete_a_childless_planning_task_stores_done_and_one_event() {
 }
 
 #[test]
-fn complete_records_a_new_closure_on_an_already_finished_task() {
+fn complete_refuses_an_already_finished_task() {
     let rig = Rig::new();
     let meta_task_id = rig.submit_id(rig.request());
     rig.covey
         .complete_meta_task(rig.complete_request(&meta_task_id))
         .expect("complete the childless task");
-    rig.covey
+
+    let error = rig
+        .covey
         .complete_meta_task(
             rig.complete_request(&meta_task_id)
                 .with_closure(MetaTaskClosure::UpstreamClosed),
         )
-        .expect("record why a finished task closed");
+        .expect_err("a finished task cannot complete a second time");
+    assert!(matches!(error, CoveyError::IllegalTransition { .. }));
 
     let status = rig.status(&meta_task_id);
     assert_eq!(status.meta_task().state(), MetaTaskState::Completed);
     assert_eq!(
         status.meta_task().closure,
-        Some(MetaTaskClosure::UpstreamClosed),
-        "a finished task can still record its closure"
+        Some(MetaTaskClosure::Done),
+        "the refused completion leaves the stored closure alone"
     );
     assert_eq!(
         rig.events_of(&meta_task_id, EventType::MetaTaskCompleted)
             .len(),
-        2,
-        "each completion call records its own event"
+        1,
+        "the refused completion appends no second event"
     );
 }
 
