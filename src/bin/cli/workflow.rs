@@ -16,6 +16,12 @@ pub(crate) enum SubtaskCommand {
     Abandon(AbandonSubtaskArgs),
     /// Move an available subtask that nobody holds to abandoned.
     Retire(RetireSubtaskArgs),
+    /// Update the title or priority of an open direct work subtask.
+    Update(UpdateSubtaskArgs),
+    /// Reopen a settled direct work subtask back to available.
+    Reopen(ReopenSubtaskArgs),
+    /// Synchronize a meta task's open direct subtasks to an ordered title list.
+    Sync(SyncSubtasksArgs),
     Status(SubtaskStatusArgs),
     Candidates(SubtaskCandidatesArgs),
     Availability(SubtaskAvailabilityArgs),
@@ -187,6 +193,63 @@ pub(crate) struct RetireSubtaskArgs {
     pub(crate) session: SessionArg,
     #[arg(long)]
     pub(crate) subtask_id: String,
+    #[arg(long)]
+    pub(crate) idempotency_key: Option<String>,
+}
+
+#[derive(Args, Debug)]
+#[command(group(
+    clap::ArgGroup::new("subtask_field_change")
+        .required(true)
+        .multiple(true)
+        .args(["title", "priority"])
+))]
+pub(crate) struct UpdateSubtaskArgs {
+    #[command(flatten)]
+    pub(crate) session: SessionArg,
+    #[arg(long)]
+    pub(crate) subtask_id: String,
+    /// New title for the subtask.
+    #[arg(long)]
+    pub(crate) title: Option<String>,
+    /// New priority for the subtask.
+    #[arg(long)]
+    pub(crate) priority: Option<i64>,
+    #[arg(long)]
+    pub(crate) idempotency_key: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct ReopenSubtaskArgs {
+    #[command(flatten)]
+    pub(crate) session: SessionArg,
+    #[arg(long)]
+    pub(crate) subtask_id: String,
+    #[arg(long)]
+    pub(crate) idempotency_key: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct SyncSubtasksArgs {
+    #[command(flatten)]
+    pub(crate) session: SessionArg,
+    /// Meta-task id to synchronize.
+    #[arg(long, conflicts_with_all = ["handle"], required_unless_present_any = ["handle"])]
+    pub(crate) meta_task_id: Option<String>,
+    /// Store-issued handle to synchronize, as `12` or `#12`.
+    #[arg(
+        long,
+        value_name = "N",
+        conflicts_with_all = ["meta_task_id"],
+        required_unless_present_any = ["meta_task_id"]
+    )]
+    pub(crate) handle: Option<String>,
+    /// Ordered subtask titles to sync to. Repeat for each item.
+    #[arg(long = "title", value_name = "TITLE", required = true, action = clap::ArgAction::Append)]
+    pub(crate) title: Vec<String>,
+    /// Reopen a completed direct-only meta task before synchronizing.
+    #[arg(long)]
+    pub(crate) reopen: bool,
     #[arg(long)]
     pub(crate) idempotency_key: Option<String>,
 }

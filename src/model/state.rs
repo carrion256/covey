@@ -205,6 +205,8 @@ pub enum EventType {
     SubtaskFailed,
     SubtaskAbandoned,
     SubtaskRetired,
+    SubtaskUpdated,
+    SubtaskReopened,
     ClaimReleased,
     ClaimRenewed,
     ArtifactPublished,
@@ -241,6 +243,7 @@ pub enum EventType {
     MetaTaskCompleted,
     MetaTaskAnnotated,
     MetaTaskUpdated,
+    MetaTaskReopened,
     MetaTaskAutoCompleted,
     StorePruned,
 }

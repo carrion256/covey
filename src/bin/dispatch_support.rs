@@ -17,9 +17,10 @@ use covey::{
     RecordApplyGateBlockerReq, RecordApplyVerificationReq, RecordLandingReceiptReq,
     RecordOpenSpecArchiveStatusReq, RecordPermissiveLandingReceiptReq, RecordRuntimeAttestationReq,
     RecordSettlementReconcileBlockerReq, RegisterSessionReq, ReleaseClaimReq,
-    ReleaseReservationReq, RenewClaimReq, RenewReservationReq, RequestReservationReq,
-    RequestReviewReq, ResolveConflictReq, RetireSubtaskReq, RetrySubtaskReq, SessionRole,
-    SettlementTarget, StartSubtaskReq, SubmitMetaTaskReq, SubtaskKind, SupersedeQueueItemReq,
+    ReleaseReservationReq, RenewClaimReq, RenewReservationReq, ReopenMetaTaskReq, ReopenSubtaskReq,
+    RequestReservationReq, RequestReviewReq, ResolveConflictReq, RetireSubtaskReq, RetrySubtaskReq,
+    SessionRole, SettlementTarget, StartSubtaskReq, SubmitMetaTaskReq, SubtaskKind,
+    SubtaskPriority, SubtaskTitle, SupersedeQueueItemReq, SyncSubtasksReq, UpdateSubtaskReq,
     VerifyLandingAuthorizationReq,
 };
 use uuid::Uuid;

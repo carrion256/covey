@@ -197,6 +197,19 @@ pub(super) fn dispatch_meta(
                 format!("meta_task updated {meta_task_id}"),
             ))
         }
+        MetaCommand::Reopen(args) => {
+            let meta_task_id = resolve_meta_task_id(store, args.meta_task_id, args.handle)?;
+            let summary = store.reopen_meta_task(ReopenMetaTaskReq::try_from_raw_parts(
+                actor.session_token(store, args.session, PLANNING)?,
+                meta_task_id.clone(),
+                args.idempotency_key
+                    .unwrap_or_else(|| new_idempotency_key("reopen-meta-task")),
+            )?)?;
+            Ok(Rendered::summary(
+                summary,
+                format!("meta_task reopened {meta_task_id}"),
+            ))
+        }
         MetaCommand::LinkSource(args) => {
             store.link_meta_task_source(LinkMetaTaskSourceReq::try_from_raw_parts(
                 actor.session_token(store, args.session, PLANNING)?,
@@ -268,7 +281,7 @@ fn field_change<T>(value: Option<T>, clear: bool) -> Option<FieldChange<T>> {
 ///
 /// Exactly one of the two selectors is accepted by the argument parser, so the
 /// empty pair only reports a selector the parser let through.
-fn resolve_meta_task_id(
+pub(super) fn resolve_meta_task_id(
     store: &Covey,
     meta_task_id: Option<String>,
     handle: Option<String>,

@@ -23,16 +23,17 @@ use super::{
     RecordOpenSpecArchiveStatusReq, RecordOperatorBlockerReq, RecordPermissiveLandingReceiptReq,
     RecordProseApplyBlockerReq, RecordRuntimeAttestationReq, RecordSettlementReconcileBlockerReq,
     RecordVcsPacketStackEntryReq, RecordVcsPrPublicationReq, RecordVcsWorkspaceReq,
-    ReleaseClaimReq, RequestReservationReq, RequestReviewReq, ReservationId, ReservationState,
-    ResolveConflictReq, ResolveOperatorBlockerReq, RetireSubtaskReq, ReviewId, ReviewState,
-    ReviewVerdict, RoutingKey, RuntimeContainerId, RuntimeProcessId, ScopeClass, SessionHandle,
-    SessionHeartbeatTick, SessionRole, SessionState, SessionToken, SettlementReconcileEvidenceId,
-    SettlementReconcileReason, SettlementTarget, StartSubtaskReq, SubmitMetaTaskReq, SubtaskId,
-    SubtaskKind, SubtaskPriority, SubtaskState, SubtaskTitle, SupersedeQueueItemReq, TimestampMs,
-    UpdateMetaTaskReq, VcsPacketStackEntryId, VcsPacketStackEntryState, VcsPrPublicationId,
-    VcsPrPublicationKind, VcsPrPublicationStatus, VcsWorkspaceCleanliness, VcsWorkspaceId,
-    VcsWorkspaceKind, VcsWorkspaceObservationReason, VcsWorkspacePath, VcsWorkspaceRef,
-    VcsWorkspaceState, VerifierId,
+    ReleaseClaimReq, ReopenMetaTaskReq, ReopenSubtaskReq, RequestReservationReq, RequestReviewReq,
+    ReservationId, ReservationState, ResolveConflictReq, ResolveOperatorBlockerReq,
+    RetireSubtaskReq, ReviewId, ReviewState, ReviewVerdict, RoutingKey, RuntimeContainerId,
+    RuntimeProcessId, ScopeClass, SessionHandle, SessionHeartbeatTick, SessionRole, SessionState,
+    SessionToken, SettlementReconcileEvidenceId, SettlementReconcileReason, SettlementTarget,
+    StartSubtaskReq, SubmitMetaTaskReq, SubtaskId, SubtaskKind, SubtaskPriority, SubtaskState,
+    SubtaskTitle, SupersedeQueueItemReq, TimestampMs, UpdateMetaTaskReq, UpdateSubtaskReq,
+    VcsPacketStackEntryId, VcsPacketStackEntryState, VcsPrPublicationId, VcsPrPublicationKind,
+    VcsPrPublicationStatus, VcsWorkspaceCleanliness, VcsWorkspaceId, VcsWorkspaceKind,
+    VcsWorkspaceObservationReason, VcsWorkspacePath, VcsWorkspaceRef, VcsWorkspaceState,
+    VerifierId,
 };
 
 /// Persisted session row.
@@ -4834,6 +4835,7 @@ pub enum EventPayload {
     MetaTaskCompleted(CompleteMetaTaskReq),
     MetaTaskAnnotated(AnnotateMetaTaskReq),
     MetaTaskUpdated(UpdateMetaTaskReq),
+    MetaTaskReopened(ReopenMetaTaskReq),
     MetaTaskAutoCompleted(MetaTaskAutoCompletedPayload),
     SubtaskCreated(CreateSubtaskRequest),
     WorkSubtaskCreated(CreateWorkSubtaskReq),
@@ -4844,6 +4846,8 @@ pub enum EventPayload {
     SubtaskFailed(AttemptOutcome),
     SubtaskAbandoned(AbandonSubtaskReq),
     SubtaskRetired(RetireSubtaskReq),
+    SubtaskUpdated(UpdateSubtaskReq),
+    SubtaskReopened(ReopenSubtaskReq),
     ClaimReleased(ReleaseClaimReq),
     ClaimRenewed(ClaimResult),
     ArtifactPublished(PublishArtifactReq),
@@ -4894,6 +4898,7 @@ impl EventPayload {
             Self::MetaTaskCompleted(_) => EventType::MetaTaskCompleted,
             Self::MetaTaskAnnotated(_) => EventType::MetaTaskAnnotated,
             Self::MetaTaskUpdated(_) => EventType::MetaTaskUpdated,
+            Self::MetaTaskReopened(_) => EventType::MetaTaskReopened,
             Self::MetaTaskAutoCompleted(_) => EventType::MetaTaskAutoCompleted,
             Self::SubtaskCreated(_) => EventType::SubtaskCreated,
             Self::WorkSubtaskCreated(_) => EventType::WorkSubtaskCreated,
@@ -4904,6 +4909,8 @@ impl EventPayload {
             Self::SubtaskFailed(_) => EventType::SubtaskFailed,
             Self::SubtaskAbandoned(_) => EventType::SubtaskAbandoned,
             Self::SubtaskRetired(_) => EventType::SubtaskRetired,
+            Self::SubtaskUpdated(_) => EventType::SubtaskUpdated,
+            Self::SubtaskReopened(_) => EventType::SubtaskReopened,
             Self::ClaimReleased(_) => EventType::ClaimReleased,
             Self::ClaimRenewed(_) => EventType::ClaimRenewed,
             Self::ArtifactPublished(_) => EventType::ArtifactPublished,
@@ -4956,6 +4963,7 @@ impl EventPayload {
             | Self::MetaTaskCompleted(_)
             | Self::MetaTaskAnnotated(_)
             | Self::MetaTaskUpdated(_)
+            | Self::MetaTaskReopened(_)
             | Self::MetaTaskAutoCompleted(_)
             | Self::MetaTaskSourceLinked(_) => ObjectType::MetaTask,
             Self::SubtaskCreated(_)
@@ -4965,7 +4973,9 @@ impl EventPayload {
             | Self::SubtaskRetried(_)
             | Self::SubtaskFailed(_)
             | Self::SubtaskAbandoned(_)
-            | Self::SubtaskRetired(_) => ObjectType::Subtask,
+            | Self::SubtaskRetired(_)
+            | Self::SubtaskUpdated(_)
+            | Self::SubtaskReopened(_) => ObjectType::Subtask,
             Self::SubtaskClaimed(_)
             | Self::ClaimReleased(_)
             | Self::ClaimRenewed(_)

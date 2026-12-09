@@ -1511,6 +1511,19 @@ pub struct MetaTaskSubmission {
     pub subtasks: Vec<SubmittedSubtask>,
 }
 
+/// Outcome of synchronizing a meta task's open `direct` work subtasks to an
+/// ordered title list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncSubtasksResult {
+    pub meta_task_id: MetaTaskId,
+    pub reopened: bool,
+    pub created: Vec<SubmittedSubtask>,
+    pub updated: Vec<SubtaskId>,
+    pub retired: Vec<SubtaskId>,
+    pub kept: Vec<SubtaskId>,
+    pub skipped_held: Vec<SubtaskId>,
+}
+
 /// Outcome of ensuring the active session of an agent principal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionEnsured {

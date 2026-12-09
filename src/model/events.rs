@@ -48,6 +48,9 @@ impl EventPayload {
             EventType::MetaTaskUpdated => {
                 Self::MetaTaskUpdated(serde_json::from_str(payload_json)?)
             }
+            EventType::MetaTaskReopened => {
+                Self::MetaTaskReopened(serde_json::from_str(payload_json)?)
+            }
             EventType::MetaTaskAutoCompleted => {
                 Self::MetaTaskAutoCompleted(serde_json::from_str(payload_json)?)
             }
@@ -66,6 +69,10 @@ impl EventPayload {
                 Self::SubtaskAbandoned(serde_json::from_str(payload_json)?)
             }
             EventType::SubtaskRetired => Self::SubtaskRetired(serde_json::from_str(payload_json)?),
+            EventType::SubtaskUpdated => Self::SubtaskUpdated(serde_json::from_str(payload_json)?),
+            EventType::SubtaskReopened => {
+                Self::SubtaskReopened(serde_json::from_str(payload_json)?)
+            }
             EventType::ClaimReleased => Self::ClaimReleased(serde_json::from_str(payload_json)?),
             EventType::ClaimRenewed => Self::ClaimRenewed(serde_json::from_str(payload_json)?),
             EventType::ArtifactPublished => {

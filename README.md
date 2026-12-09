@@ -681,6 +681,14 @@ covey meta update --session-token <orch-session> --handle 12 --urgency high --du
 covey meta update --session-token <orch-session> --handle 12 --clear-due
 ```
 
+`meta reopen` moves a `completed` direct-only meta task back to `planning`,
+clears its `closure`, and appends `meta_task_reopened`. It refuses `cancelled`
+tasks and any meta task that owns a `reviewed` or `canonical_apply` subtask:
+
+```bash
+covey meta reopen --as me --handle 12
+```
+
 `--title`, `--urgency`, and `--due` each have a `--clear-<field>` twin
 (`--clear-title`, `--clear-urgency`, `--clear-due`). At least one change is
 required, and one call cannot both set and clear a field. The update needs an
@@ -804,6 +812,29 @@ event; work that is claimed is abandoned by its owner instead:
 ```bash
 covey subtask retire --session-token <orch-session> --subtask-id <subtask>
 ```
+
+### Direct Todo Lifecycle (`update`, `reopen`, `sync`)
+
+Direct work subtasks carry no artifact digest, review verdict, or apply-queue
+receipt, so an orchestrator can revise them without leaving the audit trail:
+
+- `covey subtask update --subtask-id <id> [--title ...] [--priority ...]`
+  renames or reprioritizes an open `direct` work subtask and appends
+  `subtask_updated`. Terminal or governed (`reviewed`/`canonical_apply`)
+  subtasks are refused.
+- `covey subtask reopen --subtask-id <id>` moves a settled `direct` work
+  subtask (`completed`, `abandoned`, or `failed`) back to `available`, preserving
+  all prior `subtask_attempt_outcomes` rows and appending `subtask_reopened`. If
+  the parent meta task is `completed` and direct-only, it is reopened to
+  `active` in the same transaction; `cancelled` parents and governed subtasks
+  are refused.
+- `covey subtask sync (--handle N | --meta-task-id <id>) --title "step 1" --title "step 2" [--reopen]`
+  synchronizes a meta task's open `direct` work subtasks to an ordered title
+  list in one transaction: matching open items are kept and reprioritized to
+  list order, new items are created before obsolete unheld `available` items are
+  retired (so the parent never auto-completes mid-sync), and held items are
+  never stolen (reported in `skipped_held`). With `--reopen`, a `completed`
+  direct-only meta task is reopened in the same transaction.
 
 ### OpenSpec Import
 

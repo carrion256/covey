@@ -46,6 +46,8 @@ const fn event_type_name(event_type: EventType) -> &'static str {
         EventType::SubtaskFailed => "subtask_failed",
         EventType::SubtaskAbandoned => "subtask_abandoned",
         EventType::SubtaskRetired => "subtask_retired",
+        EventType::SubtaskUpdated => "subtask_updated",
+        EventType::SubtaskReopened => "subtask_reopened",
         EventType::ClaimReleased => "claim_released",
         EventType::ClaimRenewed => "claim_renewed",
         EventType::ArtifactPublished => "artifact_published",
@@ -82,6 +84,7 @@ const fn event_type_name(event_type: EventType) -> &'static str {
         EventType::MetaTaskCompleted => "meta_task_completed",
         EventType::MetaTaskAnnotated => "meta_task_annotated",
         EventType::MetaTaskUpdated => "meta_task_updated",
+        EventType::MetaTaskReopened => "meta_task_reopened",
         EventType::MetaTaskAutoCompleted => "meta_task_auto_completed",
         EventType::StorePruned => "store_pruned",
     }

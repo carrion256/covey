@@ -1625,6 +1625,167 @@ impl RetireSubtaskReq {
     }
 }
 
+/// Request to update the title or priority of an open `direct` work subtask.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateSubtaskReq {
+    pub session_token: SessionToken,
+    pub subtask_id: SubtaskId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<SubtaskTitle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<SubtaskPriority>,
+    pub idempotency_key: IdempotencyKey,
+}
+
+impl UpdateSubtaskReq {
+    /// Builds an empty update-subtask request; chain [`Self::with_title`] or
+    /// [`Self::with_priority`] before submitting.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the session token or subtask id is invalid.
+    pub fn try_from_raw_parts(
+        session_token: impl Into<String>,
+        subtask_id: impl Into<String>,
+        idempotency_key: impl Into<String>,
+    ) -> Result<Self, CoveyTypeValidationError> {
+        Ok(Self {
+            session_token: SessionToken::parse(session_token.into())?,
+            subtask_id: SubtaskId::parse(subtask_id.into())?,
+            title: None,
+            priority: None,
+            idempotency_key: parse_idempotency_key(idempotency_key)?,
+        })
+    }
+
+    /// Sets the new subtask title.
+    #[must_use]
+    pub fn with_title(mut self, title: SubtaskTitle) -> Self {
+        self.title = Some(title);
+        self
+    }
+
+    /// Sets the new subtask priority.
+    #[must_use]
+    pub const fn with_priority(mut self, priority: SubtaskPriority) -> Self {
+        self.priority = Some(priority);
+        self
+    }
+
+    /// True when the request changes neither title nor priority.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.title.is_none() && self.priority.is_none()
+    }
+}
+
+/// Request to reopen a settled `direct` work subtask (`completed`, `abandoned`,
+/// or `failed`) back to `available`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReopenSubtaskReq {
+    pub session_token: SessionToken,
+    pub subtask_id: SubtaskId,
+    pub idempotency_key: IdempotencyKey,
+}
+
+impl ReopenSubtaskReq {
+    /// Builds a reopen-subtask request from unvalidated scalar values.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the session token or subtask id is invalid.
+    pub fn try_from_raw_parts(
+        session_token: impl Into<String>,
+        subtask_id: impl Into<String>,
+        idempotency_key: impl Into<String>,
+    ) -> Result<Self, CoveyTypeValidationError> {
+        Ok(Self {
+            session_token: SessionToken::parse(session_token.into())?,
+            subtask_id: SubtaskId::parse(subtask_id.into())?,
+            idempotency_key: parse_idempotency_key(idempotency_key)?,
+        })
+    }
+}
+
+/// Request to reopen a `completed` direct-only meta task back to `planning`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReopenMetaTaskReq {
+    pub session_token: SessionToken,
+    pub meta_task_id: MetaTaskId,
+    pub idempotency_key: IdempotencyKey,
+}
+
+impl ReopenMetaTaskReq {
+    /// Builds a reopen-meta-task request from unvalidated scalar values.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the session token or meta-task id is invalid.
+    pub fn try_from_raw_parts(
+        session_token: impl Into<String>,
+        meta_task_id: impl Into<String>,
+        idempotency_key: impl Into<String>,
+    ) -> Result<Self, CoveyTypeValidationError> {
+        Ok(Self {
+            session_token: SessionToken::parse(session_token.into())?,
+            meta_task_id: MetaTaskId::parse(meta_task_id.into())?,
+            idempotency_key: parse_idempotency_key(idempotency_key)?,
+        })
+    }
+}
+
+/// Request to synchronize a meta task's open `direct` work subtasks to an
+/// ordered title list in one transaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncSubtasksReq {
+    pub session_token: SessionToken,
+    pub meta_task_id: MetaTaskId,
+    pub titles: Vec<SubtaskTitle>,
+    #[serde(default)]
+    pub reopen: bool,
+    pub idempotency_key: IdempotencyKey,
+}
+
+impl SyncSubtasksReq {
+    /// Builds a sync-subtasks request from unvalidated scalar values.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the session token, meta-task id, or any title is
+    /// invalid, or when `titles` is empty.
+    pub fn try_from_raw_parts(
+        session_token: impl Into<String>,
+        meta_task_id: impl Into<String>,
+        titles: Vec<String>,
+        idempotency_key: impl Into<String>,
+    ) -> Result<Self, CoveyTypeValidationError> {
+        if titles.is_empty() {
+            return Err(CoveyTypeValidationError::new(
+                "titles",
+                "at least one subtask title is required",
+            ));
+        }
+        let titles = titles
+            .into_iter()
+            .map(SubtaskTitle::parse)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            session_token: SessionToken::parse(session_token.into())?,
+            meta_task_id: MetaTaskId::parse(meta_task_id.into())?,
+            titles,
+            reopen: false,
+            idempotency_key: parse_idempotency_key(idempotency_key)?,
+        })
+    }
+
+    /// Reopens a `completed` direct-only meta task in the same transaction.
+    #[must_use]
+    pub const fn with_reopen(mut self, reopen: bool) -> Self {
+        self.reopen = reopen;
+        self
+    }
+}
+
 /// Request to release a held claim.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseClaimReq {

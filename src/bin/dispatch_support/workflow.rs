@@ -204,6 +204,59 @@ pub(super) fn dispatch_subtask(
                 format!("subtask retired {}", args.subtask_id),
             ))
         }
+        SubtaskCommand::Update(args) => {
+            let mut req = UpdateSubtaskReq::try_from_raw_parts(
+                actor.session_token(store, args.session, PLANNING)?,
+                args.subtask_id.clone(),
+                args.idempotency_key
+                    .unwrap_or_else(|| new_idempotency_key("update-subtask")),
+            )?;
+            if let Some(title) = args.title {
+                req = req.with_title(SubtaskTitle::parse(title)?);
+            }
+            if let Some(priority) = args.priority {
+                req = req.with_priority(SubtaskPriority::parse(priority)?);
+            }
+            let view = store.update_subtask(req)?;
+            Ok(Rendered::summary(
+                view,
+                format!("subtask updated {}", args.subtask_id),
+            ))
+        }
+        SubtaskCommand::Reopen(args) => {
+            let view = store.reopen_subtask(ReopenSubtaskReq::try_from_raw_parts(
+                actor.session_token(store, args.session, PLANNING)?,
+                args.subtask_id.clone(),
+                args.idempotency_key
+                    .unwrap_or_else(|| new_idempotency_key("reopen-subtask")),
+            )?)?;
+            Ok(Rendered::summary(
+                view,
+                format!("subtask reopened {}", args.subtask_id),
+            ))
+        }
+        SubtaskCommand::Sync(args) => {
+            let meta_task_id =
+                super::meta::resolve_meta_task_id(store, args.meta_task_id, args.handle)?;
+            let req = SyncSubtasksReq::try_from_raw_parts(
+                actor.session_token(store, args.session, PLANNING)?,
+                meta_task_id.clone(),
+                args.title,
+                args.idempotency_key
+                    .unwrap_or_else(|| new_idempotency_key("sync-subtasks")),
+            )?
+            .with_reopen(args.reopen);
+            let result = store.sync_subtasks(req)?;
+            let human = format!(
+                "subtasks synced {meta_task_id} (created={}, updated={}, retired={}, kept={}, skipped_held={})",
+                result.created.len(),
+                result.updated.len(),
+                result.retired.len(),
+                result.kept.len(),
+                result.skipped_held.len(),
+            );
+            Ok(Rendered::summary(result, human))
+        }
         SubtaskCommand::Status(args) => {
             let status = store.subtask_status(&args.subtask_id)?;
             Ok(Rendered::pretty(&status))
