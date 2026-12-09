@@ -1552,3 +1552,63 @@ fn a_completed_childless_task_takes_no_new_subtask_and_stays_closed() {
         "the refused request writes no subtask"
     );
 }
+
+#[test]
+fn list_filters_by_tier_and_exclude_tier_while_preserving_untiered_rows() {
+    let rig = Rig::new();
+    let untiered = rig.submit_id(rig.request());
+    let scratch = rig.submit_id(rig.request());
+    let inbox = rig.submit_id(rig.request());
+
+    rig.covey
+        .annotate_meta_task(
+            AnnotateMetaTaskReq::try_from_raw_parts(
+                rig.orchestrator.clone(),
+                scratch.clone(),
+                MetaTaskAnnotationChange::Set(
+                    MetaTaskAnnotationValue::tier("pi-scratch").expect("valid tier"),
+                ),
+                id_key("annotate-scratch"),
+            )
+            .expect("valid request"),
+        )
+        .expect("annotate scratch");
+    rig.covey
+        .annotate_meta_task(
+            AnnotateMetaTaskReq::try_from_raw_parts(
+                rig.orchestrator.clone(),
+                inbox.clone(),
+                MetaTaskAnnotationChange::Set(
+                    MetaTaskAnnotationValue::tier("inbox").expect("valid tier"),
+                ),
+                id_key("annotate-inbox"),
+            )
+            .expect("valid request"),
+        )
+        .expect("annotate inbox");
+
+    let only_scratch = rig.list(MetaTaskListQuery::new(50, 0).with_tier("pi-scratch"));
+    assert_eq!(
+        only_scratch
+            .iter()
+            .map(|row| row.meta_task_id().as_str())
+            .collect::<Vec<_>>(),
+        vec![scratch.as_str()]
+    );
+
+    let without_scratch = rig.list(MetaTaskListQuery::new(50, 0).with_exclude_tier("pi-scratch"));
+    let ids: Vec<&str> = without_scratch
+        .iter()
+        .map(|row| row.meta_task_id().as_str())
+        .collect();
+    assert!(ids.contains(&untiered.as_str()), "untiered rows remain");
+    assert!(ids.contains(&inbox.as_str()), "other tiers remain");
+    assert!(!ids.contains(&scratch.as_str()), "excluded tier is omitted");
+
+    let contradictory = rig.list(
+        MetaTaskListQuery::new(50, 0)
+            .with_tier("pi-scratch")
+            .with_exclude_tier("pi-scratch"),
+    );
+    assert!(contradictory.is_empty());
+}
