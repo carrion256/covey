@@ -27,6 +27,8 @@ pub(crate) enum MetaCommand {
     Annotate(AnnotateMetaArgs),
     /// Set or clear the title, urgency, or due date of a meta task.
     Update(UpdateMetaArgs),
+    /// Reopen a completed direct-only meta task back to planning.
+    Reopen(ReopenMetaArgs),
     LinkSource(LinkSourceMetaArgs),
     Status(MetaStatusArgs),
     List(MetaListArgs),
@@ -330,6 +332,25 @@ pub(crate) struct UpdateMetaArgs {
     /// Remove the due date.
     #[arg(long)]
     pub(crate) clear_due: bool,
+    #[arg(long)]
+    pub(crate) idempotency_key: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct ReopenMetaArgs {
+    #[command(flatten)]
+    pub(crate) session: SessionArg,
+    /// Meta-task id to reopen.
+    #[arg(long, conflicts_with_all = ["handle"], required_unless_present_any = ["handle"])]
+    pub(crate) meta_task_id: Option<String>,
+    /// Store-issued handle to reopen, as `12` or `#12`.
+    #[arg(
+        long,
+        value_name = "N",
+        conflicts_with_all = ["meta_task_id"],
+        required_unless_present_any = ["meta_task_id"]
+    )]
+    pub(crate) handle: Option<String>,
     #[arg(long)]
     pub(crate) idempotency_key: Option<String>,
 }

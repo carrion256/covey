@@ -13,11 +13,11 @@ use crate::{
         LinkMetaTaskSourceReq, MetaTask, MetaTaskAnnotationChange, MetaTaskAnnotationValue,
         MetaTaskClosure, MetaTaskHandle, MetaTaskId, MetaTaskListQuery, MetaTaskSourceLinkDraft,
         MetaTaskSourceLinkProvenance, MetaTaskState, MetaTaskStatus, MetaTaskSubmission,
-        MetaTaskSummary, MetaTaskTitle, MetaTaskUrgency, ObjectType, ReadyQueueState, ReviewState,
-        SessionRole, SubmitMetaTaskReq, SubmittedSubtask, SubtaskId, SubtaskPriority, SubtaskState,
-        TimestampMs, UpdateMetaTaskReq, claim_state_name, meta_task_annotation_key_name,
-        meta_task_closure_name, meta_task_state_name, meta_task_urgency_name,
-        ready_queue_state_name, review_state_name, subtask_state_name,
+        MetaTaskSummary, MetaTaskTitle, MetaTaskUrgency, ObjectType, ReadyQueueState,
+        ReopenMetaTaskReq, ReviewState, SessionRole, SubmitMetaTaskReq, SubmittedSubtask,
+        SubtaskId, SubtaskPriority, SubtaskState, TimestampMs, UpdateMetaTaskReq, claim_state_name,
+        meta_task_annotation_key_name, meta_task_closure_name, meta_task_state_name,
+        meta_task_urgency_name, ready_queue_state_name, review_state_name, subtask_state_name,
     },
     ops::workflow::create_work_subtask_tx,
     queries::{
@@ -369,6 +369,36 @@ impl Covey {
         result
     }
 
+    /// Reopens a `completed` direct-only meta task back to `planning` and
+    /// clears its closure.
+    ///
+    /// Refuses tasks in any state other than `completed` (`cancelled` stays
+    /// terminal) and refuses any meta task that owns a `reviewed` or
+    /// `canonical_apply` subtask so governed settlement remains immutable.
+    pub fn reopen_meta_task(&self, req: ReopenMetaTaskReq) -> Result<MetaTaskSummary> {
+        let started_at = Instant::now();
+        let result = self.with_write_tx(|tx, now| {
+            crate::store::with_idempotent_mutation(
+                tx,
+                req.session_token.as_str(),
+                "reopen_meta_task",
+                &req.idempotency_key,
+                &req,
+                TimestampMs::parse(now)?,
+                || reopen_meta_task_tx(tx, &req, MetaTaskState::Planning, now),
+            )?;
+            load_meta_task_summary_tx(tx, req.meta_task_id.as_str())
+        });
+        self.log_operation(
+            "reopen_meta_task",
+            req.session_token.as_str(),
+            started_at,
+            &result,
+            |_| vec![format!("meta_task:{}", req.meta_task_id)],
+        );
+        result
+    }
+
     /// Attaches an intake source backlink to an existing meta task.
     ///
     /// Provenance is set once: a meta task that already carries a link is
@@ -583,6 +613,75 @@ fn complete_meta_task_tx(tx: &Transaction<'_>, req: &CompleteMetaTaskReq, now: i
         req.meta_task_id.as_str(),
         req.session_token.as_str(),
         &event_payload,
+        now,
+    )?;
+    Ok(())
+}
+
+/// Ensures no subtask under `meta_task_id` uses a governed completion policy.
+pub(crate) fn ensure_meta_task_direct_only_tx(
+    tx: &Transaction<'_>,
+    meta_task_id: &str,
+    operation: &'static str,
+) -> Result<()> {
+    let subtasks = load_subtasks_for_meta_task_tx(tx, meta_task_id)?;
+    for subtask in subtasks {
+        let policy = subtask.completion_policy();
+        if policy != crate::model::CompletionPolicy::Direct {
+            return Err(CoveyError::CompletionPolicyViolation {
+                operation: operation.to_owned(),
+                policy,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Reopens a `completed` direct-only meta task into `target_state` (`planning`
+/// or `active`), clears its `closure`, and appends `meta_task_reopened`.
+pub(crate) fn reopen_meta_task_tx(
+    tx: &Transaction<'_>,
+    req: &ReopenMetaTaskReq,
+    target_state: MetaTaskState,
+    now: i64,
+) -> Result<()> {
+    require_role(tx, req.session_token.as_str(), &[SessionRole::Orchestrator])?;
+    ensure_length("meta_task_id", req.meta_task_id.as_str(), MAX_OBJECT_ID_LEN)?;
+    let meta_task = load_meta_task_tx(tx, req.meta_task_id.as_str())?;
+    ensure_transition(
+        meta_task.state(),
+        target_state,
+        ObjectType::MetaTask,
+        meta_task.state() == MetaTaskState::Completed,
+    )?;
+    ensure_meta_task_direct_only_tx(tx, req.meta_task_id.as_str(), "reopen_meta_task")?;
+    let updated = tx.execute(
+        r#"
+        UPDATE meta_tasks
+        SET state = ?2, closure = NULL, updated_at = ?3
+        WHERE meta_task_id = ?1 AND state = ?4
+        "#,
+        params![
+            req.meta_task_id.as_str(),
+            meta_task_state_name(target_state),
+            now,
+            meta_task_state_name(MetaTaskState::Completed),
+        ],
+    )?;
+    if updated != 1 {
+        return Err(CoveyError::IllegalTransition {
+            from: meta_task.state().into(),
+            to: target_state.into(),
+            object: ObjectType::MetaTask,
+        });
+    }
+    append_session_event(
+        tx,
+        EventType::MetaTaskReopened,
+        ObjectType::MetaTask,
+        req.meta_task_id.as_str(),
+        req.session_token.as_str(),
+        req,
         now,
     )?;
     Ok(())

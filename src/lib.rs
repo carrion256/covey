@@ -91,6 +91,7 @@ pub use model::{
     MetaTaskAnnotationKey, MetaTaskAnnotationValue, MetaTaskAnnotations, MetaTaskClosure,
     MetaTaskDedupeKey, MetaTaskHandle, MetaTaskListQuery, MetaTaskListState, MetaTaskSort,
     MetaTaskSubmission, MetaTaskSummaryParts, MetaTaskTitle, MetaTaskUrgency, PruneResult,
-    RetireSubtaskReq, SessionEnsured, SubmittedSubtask, UpdateMetaTaskReq,
+    ReopenMetaTaskReq, ReopenSubtaskReq, RetireSubtaskReq, SessionEnsured, SubmittedSubtask,
+    SyncSubtasksReq, SyncSubtasksResult, UpdateMetaTaskReq, UpdateSubtaskReq,
 };
 pub use store::Covey;

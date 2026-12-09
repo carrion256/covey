@@ -160,6 +160,7 @@ impl Commands {
                 | MetaCommand::Complete(_)
                 | MetaCommand::Annotate(_)
                 | MetaCommand::Update(_)
+                | MetaCommand::Reopen(_)
                 | MetaCommand::LinkSource(_) => false,
             },
             Self::Subtask { command } => match command {
@@ -175,7 +176,10 @@ impl Commands {
                 | SubtaskCommand::Retry(_)
                 | SubtaskCommand::Fail(_)
                 | SubtaskCommand::Abandon(_)
-                | SubtaskCommand::Retire(_) => false,
+                | SubtaskCommand::Retire(_)
+                | SubtaskCommand::Update(_)
+                | SubtaskCommand::Reopen(_)
+                | SubtaskCommand::Sync(_) => false,
             },
             Self::Claim { command } => match command {
                 ClaimCommand::Expiring(_) => true,

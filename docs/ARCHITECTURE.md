@@ -121,6 +121,9 @@ All library mutations and read workflows hang off `Covey`, but the implementatio
 - `ops/workflow/status.rs`
   Policy/routing-aware status, candidate, availability, stuck-work, and
   expiring-claim projections.
+- `ops/workflow/todo.rs`
+  Direct-only todo lifecycle operations: `update_subtask`, `reopen_subtask`,
+  and single-transaction `sync_subtasks` (all governed policies refused).
 - `ops/queue.rs`
   Ready-queue enqueue, claim, apply, supersede, and metrics logic.
 - `ops/reservation.rs`
