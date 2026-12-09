@@ -237,6 +237,14 @@ pub(super) fn dispatch_meta(
             if let Some(dedupe_key) = args.dedupe_key {
                 query = query.with_dedupe_key(MetaTaskDedupeKey::parse(dedupe_key)?);
             }
+            if let Some(tier) = args.tier {
+                let value = MetaTaskAnnotationValue::tier(tier)?;
+                query = query.with_tier(annotation_value_text(&value));
+            }
+            if let Some(exclude_tier) = args.exclude_tier {
+                let value = MetaTaskAnnotationValue::tier(exclude_tier)?;
+                query = query.with_exclude_tier(annotation_value_text(&value));
+            }
             query = query.with_sort(args.sort.into()).with_compact(args.compact);
             let summaries = store.list_meta_tasks_with(&query)?;
             Ok(Rendered::pretty(&summaries))

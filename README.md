@@ -743,11 +743,14 @@ shows the current values under `annotations`.
 ```bash
 covey meta list --state open --due-before 2027-02-01 --sort due --limit 20
 covey meta list --source-thread-id <thread> --dedupe-key intake-77
+covey meta list --state open --exclude-tier pi-scratch
+covey meta list --tier pi-scratch --compact
 ```
 
 `--state` accepts `open`, `planning`, `active`, `completed`, and `cancelled`;
 `open` means a task that is `planning` or `active`. `--due-before`,
-`--source-thread-id`, and `--dedupe-key` filter, and `--sort` accepts
+`--source-thread-id`, `--dedupe-key`, `--tier`, and `--exclude-tier` filter
+(`--exclude-tier` keeps tasks with no `tier` annotation), and `--sort` accepts
 `created_at`, `due`, or `urgency`. `--dedupe-key` lists every task filed under
 the key, open or ended. Each row carries `meta_task_id`, `prompt_text`,
 `state`, `created_at`, `updated_at`, `title`, `urgency`, `due_on`, `closure`,

@@ -1359,6 +1359,8 @@ pub struct MetaTaskListQuery {
     due_before: Option<DueDate>,
     source_thread_id: Option<String>,
     dedupe_key: Option<MetaTaskDedupeKey>,
+    tier: Option<String>,
+    exclude_tier: Option<String>,
     sort: MetaTaskSort,
     compact: bool,
 }
@@ -1373,6 +1375,8 @@ impl MetaTaskListQuery {
             due_before: None,
             source_thread_id: None,
             dedupe_key: None,
+            tier: None,
+            exclude_tier: None,
             sort: MetaTaskSort::CreatedAt,
             compact: false,
         }
@@ -1399,6 +1403,18 @@ impl MetaTaskListQuery {
     /// Restricts the page to the meta task filed under one dedupe key.
     pub fn with_dedupe_key(mut self, dedupe_key: MetaTaskDedupeKey) -> Self {
         self.dedupe_key = Some(dedupe_key);
+        self
+    }
+
+    /// Restricts the page to meta tasks carrying this `tier` annotation value.
+    pub fn with_tier(mut self, tier: impl Into<String>) -> Self {
+        self.tier = Some(tier.into());
+        self
+    }
+
+    /// Excludes meta tasks carrying this `tier` annotation value (untiered rows remain).
+    pub fn with_exclude_tier(mut self, exclude_tier: impl Into<String>) -> Self {
+        self.exclude_tier = Some(exclude_tier.into());
         self
     }
 
@@ -1448,6 +1464,18 @@ impl MetaTaskListQuery {
     #[must_use]
     pub const fn dedupe_key(&self) -> Option<&MetaTaskDedupeKey> {
         self.dedupe_key.as_ref()
+    }
+
+    /// Returns the included `tier` annotation filter, if any.
+    #[must_use]
+    pub fn tier(&self) -> Option<&str> {
+        self.tier.as_deref()
+    }
+
+    /// Returns the excluded `tier` annotation filter, if any.
+    #[must_use]
+    pub fn exclude_tier(&self) -> Option<&str> {
+        self.exclude_tier.as_deref()
     }
 
     /// Returns the ordering of this page.

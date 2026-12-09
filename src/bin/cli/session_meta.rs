@@ -367,6 +367,12 @@ pub(crate) struct MetaListArgs {
     /// Restrict the page to the task filed under one dedupe key.
     #[arg(long)]
     pub(crate) dedupe_key: Option<String>,
+    /// Restrict the page to tasks carrying this `tier` annotation value.
+    #[arg(long)]
+    pub(crate) tier: Option<String>,
+    /// Exclude tasks carrying this `tier` annotation value (untiered rows remain).
+    #[arg(long)]
+    pub(crate) exclude_tier: Option<String>,
     /// Ordering of the page.
     #[arg(long, value_enum, default_value = "created_at")]
     pub(crate) sort: MetaTaskSortArg,

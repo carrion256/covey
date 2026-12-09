@@ -259,8 +259,20 @@ fn meta_task_page_sql(sort: MetaTaskSort, compact: bool) -> String {
                   SELECT k.meta_task_id
                     FROM meta_task_dedupe_keys k
                    WHERE k.dedupe_key = ?5))
+          AND (?6 IS NULL OR EXISTS (
+                  SELECT 1
+                    FROM meta_task_annotations a
+                   WHERE a.meta_task_id = m.meta_task_id
+                     AND a.key = 'tier'
+                     AND a.value = ?6))
+          AND (?7 IS NULL OR NOT EXISTS (
+                  SELECT 1
+                    FROM meta_task_annotations a
+                   WHERE a.meta_task_id = m.meta_task_id
+                     AND a.key = 'tier'
+                     AND a.value = ?7))
         ORDER BY {order_by}
-        LIMIT ?6 OFFSET ?7
+        LIMIT ?8 OFFSET ?9
         "#,
         select = meta_task_summary_select(compact),
     )
@@ -340,6 +352,8 @@ pub(crate) fn load_meta_task_summary_page_tx(
             due_before,
             query.source_thread_id(),
             query.dedupe_key().map(MetaTaskDedupeKey::as_str),
+            query.tier(),
+            query.exclude_tier(),
             limit,
             offset,
         ],

@@ -899,3 +899,47 @@ fn update_without_a_change_or_with_a_set_and_clear_pair_is_invalid_args() {
 
     assert_eq!(success_data(&run_db(&db, &["meta", "list"])), before);
 }
+
+#[test]
+fn list_tier_and_exclude_tier_filter_rows_and_reject_blank_values() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db = tmp.path().join("covey.db");
+    let orch = register_orchestrator(&db, "tier-list-orch");
+    let untiered = submit(&db, &orch, "plain inbox item");
+    let scratch = submit(&db, &orch, "session scratch checklist");
+    success_data(&run_db(
+        &db,
+        &[
+            "meta",
+            "annotate",
+            "--session-token",
+            &orch,
+            "--meta-task-id",
+            &scratch,
+            "--tier",
+            "pi-scratch",
+        ],
+    ));
+
+    let only_scratch = success_data(&run_db(&db, &["meta", "list", "--tier", "pi-scratch"]));
+    assert_eq!(only_scratch.as_array().expect("rows").len(), 1);
+    assert_eq!(only_scratch[0]["meta_task_id"], scratch);
+
+    let without_scratch = success_data(&run_db(
+        &db,
+        &[
+            "meta",
+            "list",
+            "--state",
+            "open",
+            "--exclude-tier",
+            "pi-scratch",
+        ],
+    ));
+    assert_eq!(without_scratch.as_array().expect("rows").len(), 1);
+    assert_eq!(without_scratch[0]["meta_task_id"], untiered);
+
+    let blank = run_db(&db, &["meta", "list", "--exclude-tier", "   "]);
+    assert_eq!(exit_code(&blank), 2);
+    assert_eq!(error_code(&blank), "invalid_args");
+}
