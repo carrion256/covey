@@ -892,7 +892,7 @@ vendored so this repository has no external path or git dependencies. See
 
 ## License
 
-AGPL-3.0-or-later. See [LICENSE](LICENSE).
+MIT + NO CLAUDE License (MITNC-1.0). See [LICENSE](LICENSE).
 
 The vendored `vendor/better-droid` snapshot is distributed under the same
 license terms as the rest of this repository.
