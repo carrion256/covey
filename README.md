@@ -764,7 +764,15 @@ the key, open or ended. Each row carries `meta_task_id`, `prompt_text`,
 `state`, `created_at`, `updated_at`, `title`, `urgency`, `due_on`, `closure`,
 `handle`, `dedupe_key`, `source_link`, `annotations`, `subtask_total`, and
 `subtask_open`. `--compact` omits `prompt_text` from every row and changes
-nothing else, for callers that scan many tasks before reading one.
+nothing else, for callers that scan many tasks before reading one. Summary
+`updated_at` is the latest update to the parent or any of its subtasks, so
+freshness includes child edits even when the parent stays active. This is a
+read-time projection; the parent's stored timestamp in `meta status` is unchanged.
+
+To verify activity against read-only database snapshots, build `target/debug/covey`
+and run `node scripts/check-meta-activity.mjs DB [DB...]` (Node 22.16+).
+`--self-check` exercises valid rows and injected failures; summaries are saved
+outside the tree and snapshots are removed.
 
 ### Session Ensure
 

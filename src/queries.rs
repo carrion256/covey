@@ -198,7 +198,10 @@ fn meta_task_summary_select(compact: bool) -> String {
                {prompt_column} AS prompt_text,
                m.state AS state,
                m.created_at AS created_at,
-               m.updated_at AS updated_at,
+               MAX(m.updated_at, COALESCE((SELECT MAX(s.updated_at)
+                                            FROM subtasks s
+                                           WHERE s.meta_task_id = m.meta_task_id),
+                                          m.updated_at)) AS updated_at,
                m.title AS title,
                m.urgency AS urgency,
                m.due_on AS due_on,

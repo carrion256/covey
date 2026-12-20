@@ -1159,6 +1159,8 @@ impl TryFrom<RawMetaTaskStatus> for MetaTaskStatus {
 
 /// Safe read projection of a meta-task for discovery listings.
 ///
+/// `updated_at` is the latest parent or child-subtask update, so discovery
+/// freshness includes work that did not change the parent's stored row.
 /// Deliberately omits the creator session token.
 #[must_use]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

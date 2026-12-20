@@ -1452,6 +1452,73 @@ fn list_sorts_place_undated_and_unurged_rows_last() {
     );
 }
 
+#[rstest]
+#[case(false)]
+#[case(true)]
+fn discovery_activity_tracks_children_without_rewriting_parent(#[case] compact: bool) {
+    let rig = Rig::new();
+    let active = rig.submit_id(rig.request());
+    let empty = rig.submit_id(rig.request());
+    let old = rig.submit_id(rig.request());
+    let first = rig.create_subtask(&active);
+    rig.create_subtask(&old);
+    let parent_before = rig.status(&active).meta_task().updated_at();
+    rig.clock.advance(8 * 86_400_000);
+    let second = rig.create_subtask(&active);
+    rig.clock.advance(1_000);
+    let edited = rig
+        .covey
+        .update_subtask(
+            covey::UpdateSubtaskReq::try_from_raw_parts(
+                &rig.orchestrator,
+                &first,
+                id_key("edit-child"),
+            )
+            .expect("request")
+            .with_title(SubtaskTitle::parse("Edited child").expect("title")),
+        )
+        .expect("edit child");
+
+    let page = rig.list(MetaTaskListQuery::new(10, 0).with_compact(compact));
+    let row = page
+        .iter()
+        .find(|row| row.meta_task_id().as_str() == active)
+        .expect("active row");
+    assert_eq!(row.updated_at(), edited.updated_at());
+    assert_eq!(rig.status(&active).meta_task().updated_at(), parent_before);
+    for id in [&empty, &old] {
+        let row = page
+            .iter()
+            .find(|row| row.meta_task_id().as_str() == id)
+            .expect("control row");
+        assert_eq!(row.updated_at().get(), NOW_MS);
+    }
+    assert!(
+        rig.covey
+            .subtask_status(&second)
+            .expect("second")
+            .subtask()
+            .updated_at()
+            < row.updated_at()
+    );
+
+    rig.clock.advance(1_000);
+    let updated_parent = rig
+        .covey
+        .update_meta_task(rig.update_request(&active).with_title(FieldChange::Set(
+            MetaTaskTitle::parse("Parent edited later").expect("title"),
+        )))
+        .expect("edit parent");
+    assert_eq!(
+        updated_parent.updated_at().get(),
+        NOW_MS + 8 * 86_400_000 + 2_000
+    );
+    assert_eq!(
+        updated_parent.updated_at(),
+        rig.status(&active).meta_task().updated_at()
+    );
+}
+
 #[test]
 fn list_counts_total_and_open_subtasks() {
     let rig = Rig::new();
