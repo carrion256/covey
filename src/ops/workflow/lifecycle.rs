@@ -36,6 +36,35 @@ use super::artifact_review::ensure_changes_requested_followup_blocks_tx;
 /// back to its lane.
 pub(crate) const MAX_CLAIM_RENEWAL_HORIZON_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
+pub(super) fn ensure_retirement_dependencies(
+    tx: &Transaction<'_>,
+    prerequisite: &str,
+) -> Result<()> {
+    let strands_dependent: bool = tx.query_row(
+        &format!(
+            "SELECT EXISTS (
+                SELECT 1 FROM subtask_dependencies d
+                JOIN subtasks s ON s.subtask_id = d.subtask_id
+                JOIN subtasks dep ON dep.subtask_id = d.depends_on_subtask_id
+                WHERE d.depends_on_subtask_id = ?1
+                  AND s.state NOT IN ('applied', 'completed', 'failed', 'abandoned', 'decided')
+                  AND NOT ({})
+            )",
+            crate::store::DEPENDENCY_SATISFIED_SQL,
+        ),
+        [prerequisite],
+        |row| row.get(0),
+    )?;
+    if strands_dependent {
+        return Err(CoveyError::InvalidSubtaskDependency {
+            reason: format!(
+                "cannot retire prerequisite {prerequisite}: retained work depends on it; keep its title or retire its dependents first"
+            ),
+        });
+    }
+    Ok(())
+}
+
 impl Covey {
     /// Claims the next available subtask on the opened workflow's route, and
     /// starts it in the same transaction when the request asks for that.
@@ -436,6 +465,7 @@ impl Covey {
                             object: ObjectType::Subtask,
                         });
                     }
+                    ensure_retirement_dependencies(tx, subtask.subtask_id.as_str())?;
                     refresh_meta_task_state(tx, &subtask.meta_task_id, now)?;
                     append_session_event(
                         tx,

@@ -767,6 +767,116 @@ fn status_reports_dependencies_and_flips_satisfied() {
     assert_eq!(harness.candidates(), vec![String::from("dependent")]);
 }
 
+#[rstest]
+#[case::same_meta(false)]
+#[case::other_meta(true)]
+fn sync_rejects_retiring_a_retained_prerequisite_atomically(#[case] other_meta: bool) {
+    let harness = Harness::new();
+    harness.created("prerequisite", "Original", &[]);
+    let dependent_meta = if other_meta {
+        harness.second_meta_task()
+    } else {
+        harness.meta_task_id.clone()
+    };
+    harness
+        .create(
+            &dependent_meta,
+            Some("dependent"),
+            "Keep",
+            &["prerequisite"],
+        )
+        .expect("dependent");
+    let before = harness.subtask_rows();
+    let events_before: i64 = harness
+        .connection()
+        .query_row("SELECT COUNT(*) FROM event_log", [], |row| row.get(0))
+        .expect("events");
+    let titles = if other_meta {
+        vec!["Replacement"]
+    } else {
+        vec!["Replacement", "Keep"]
+    };
+    let req = covey::SyncSubtasksReq::try_from_raw_parts(
+        &harness.orchestrator,
+        &harness.meta_task_id,
+        titles.into_iter().map(str::to_owned).collect(),
+        id_key("sync"),
+    )
+    .expect("request");
+    for _ in 0..2 {
+        let error = harness
+            .covey
+            .sync_subtasks(req.clone())
+            .expect_err("must not strand dependent");
+        assert!(matches!(error, CoveyError::InvalidSubtaskDependency { .. }));
+        assert_eq!(
+            harness.subtask_rows(),
+            before,
+            "replacement creation rolls back"
+        );
+        assert_eq!(harness.state_of("prerequisite"), SubtaskState::Available);
+        let events_after: i64 = harness
+            .connection()
+            .query_row("SELECT COUNT(*) FROM event_log", [], |row| row.get(0))
+            .expect("events");
+        assert_eq!(events_after, events_before, "events roll back");
+    }
+    harness.retire("dependent").expect("retire dependent first");
+    let result = harness
+        .covey
+        .sync_subtasks(req)
+        .expect("terminal dependent no longer blocks sync");
+    assert_eq!(
+        result
+            .retired
+            .iter()
+            .map(|id| id.as_str())
+            .collect::<Vec<_>>(),
+        ["prerequisite"]
+    );
+}
+
+#[test]
+fn sync_can_retire_an_entire_dependency_chain() {
+    let harness = Harness::new();
+    harness.created("prerequisite", "Original", &[]);
+    harness.created("dependent", "Old dependent", &["prerequisite"]);
+    let result = harness
+        .covey
+        .sync_subtasks(
+            covey::SyncSubtasksReq::try_from_raw_parts(
+                &harness.orchestrator,
+                &harness.meta_task_id,
+                vec!["Replacement".to_owned()],
+                id_key("sync"),
+            )
+            .expect("request"),
+        )
+        .expect("no retained dependent");
+    assert_eq!(result.retired.len(), 2);
+    assert_eq!(harness.state_of("prerequisite"), SubtaskState::Abandoned);
+    assert_eq!(harness.state_of("dependent"), SubtaskState::Abandoned);
+}
+
+#[rstest]
+fn retire_rejects_retained_dependents() {
+    let harness = Harness::new();
+    harness.created("prerequisite", "Prerequisite", &[]);
+    harness.created("dependent", "Dependent", &["prerequisite"]);
+    let before = harness.covey.fetch_events(0, 500).expect("events").len();
+    assert!(matches!(
+        harness.retire("prerequisite"),
+        Err(CoveyError::InvalidSubtaskDependency { .. })
+    ));
+    assert_eq!(harness.state_of("prerequisite"), SubtaskState::Available);
+    assert_eq!(
+        harness.covey.fetch_events(0, 500).expect("events").len(),
+        before
+    );
+    harness.retire("dependent").expect("retire dependent first");
+    harness.retire("prerequisite").expect("now safe to retire");
+}
+
 #[test]
 fn subtask_without_dependencies_is_unaffected() {
     let harness = Harness::new();
@@ -795,6 +905,49 @@ fn edge_present(mask: &[bool], from: usize, to: usize) -> bool {
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(24))]
+
+    #[test]
+    fn sync_only_retires_dependency_closed_sets(
+        edge_mask in proptest::collection::vec(any::<bool>(), MAX_SUBTASKS * MAX_SUBTASKS),
+        keep_mask in proptest::collection::vec(any::<bool>(), MAX_SUBTASKS),
+        count in 1usize..=MAX_SUBTASKS,
+    ) {
+        let harness = Harness::new();
+        let ids: Vec<String> = (0..count).map(|index| format!("task-{index}")).collect();
+        for index in 0..count {
+            let dependencies: Vec<&str> = (0..index)
+                .filter(|earlier| edge_present(&edge_mask, index, *earlier))
+                .map(|earlier| ids[earlier].as_str())
+                .collect();
+            harness.created(&ids[index], &ids[index], &dependencies);
+        }
+        let mut titles: Vec<String> = (0..count)
+            .filter(|index| keep_mask[*index])
+            .map(|index| ids[index].clone())
+            .collect();
+        titles.push("replacement".to_owned());
+        let safe = (0..count).all(|index| !keep_mask[index] ||
+            (0..index).all(|earlier| !edge_present(&edge_mask, index, earlier) || keep_mask[earlier]));
+        let before = harness.subtask_rows();
+        let result = harness.covey.sync_subtasks(
+            covey::SyncSubtasksReq::try_from_raw_parts(
+                &harness.orchestrator, &harness.meta_task_id, titles, id_key("sync-generated"),
+            ).expect("sync request"),
+        );
+        prop_assert_eq!(result.is_ok(), safe);
+        if safe {
+            for index in 0..count {
+                let expected = if keep_mask[index] { SubtaskState::Available } else { SubtaskState::Abandoned };
+                prop_assert_eq!(harness.state_of(&ids[index]), expected);
+            }
+        } else {
+            prop_assert!(matches!(result, Err(CoveyError::InvalidSubtaskDependency { .. })), "must reject dependency retirement");
+            prop_assert_eq!(harness.subtask_rows(), before);
+            for id in &ids {
+                prop_assert_eq!(harness.state_of(id), SubtaskState::Available);
+            }
+        }
+    }
 
     /// For any acyclic creation order (each new subtask depending on a random
     /// subset of the earlier ones) and any completed set, the scheduler offers
