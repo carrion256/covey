@@ -107,7 +107,8 @@ impl Covey {
     /// obsolete ones are retired so the parent never auto-completes mid-sync,
     /// and unmatched `available` unheld subtasks are retired to `abandoned`.
     /// Unmatched held subtasks are left untouched and reported in
-    /// `skipped_held`.
+    /// `skipped_held`. Retiring a prerequisite of retained nonterminal work
+    /// rejects the whole sync, including cross-meta-task dependencies.
     pub fn sync_subtasks(&self, req: SyncSubtasksReq) -> Result<SyncSubtasksResult> {
         let started_at = Instant::now();
         let resolved = (&req, &self.workflow);
@@ -315,6 +316,11 @@ impl Covey {
             } else {
                 skipped_held.push(row.subtask_id.clone());
             }
+        }
+
+        // Check the final plan so retiring an entire dependency chain remains valid.
+        for prerequisite in &retired {
+            super::lifecycle::ensure_retirement_dependencies(tx, prerequisite.as_str())?;
         }
 
         refresh_meta_task_state(tx, req.meta_task_id.as_str(), now)?;
